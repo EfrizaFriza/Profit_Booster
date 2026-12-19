@@ -1,0 +1,790 @@
+"""
+FastAPI REST + Server-Sent Events (SSE) Backend for the UMKM Treasury Copilot.
+
+Endpoints:
+- GET  /api/health
+- GET  /api/umkm/profile
+- PUT  /api/umkm/profile
+- POST /api/umkm/upload-csv
+- GET  /api/scenarios
+- POST /api/scenarios/{scenario_id}/load
+- GET  /api/portfolio
+- GET  /api/macro
+- POST /api/agent/run
+- GET  /api/agent/runs/{run_id}
+- GET  /api/agent/runs/{run_id}/stream       (SSE real-time trace stream)
+- GET  /api/proposals
+- POST /api/proposals/{proposal_id}/approve  (Atomic idempotency + TTL + Pre-Commit Drift/Solvency check)
+- POST /api/proposals/{proposal_id}/reject
+- POST /api/proposals/{proposal_id}/modify-cap
+- GET  /api/demo/drift
+- POST /api/demo/drift                       (Interactive >1% slippage drift simulator toggle)
+- GET  /api/audit-log
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel, Field
+
+load_dotenv()
+
+from app.adapters.brokers import BrokerAdapter, MockBrokerAdapter, build_broker_adapter
+from app.adapters.storage import StorageAdapter, build_storage_adapter
+from app.analyst_agent import AntigravityAnalyst, TraceEmitter, TreasuryAgentOrchestrator
+from app.config import (
+    ASSET_REGISTRY,
+    MACRO_CACHE_PATH,
+    MAX_SLIPPAGE_PCT,
+    PRICE_CACHE_PATH,
+    RUNTIME_DATA_DIR,
+    TRANSLATION_TABLE,
+    get_runtime_settings,
+)
+from app.data_ingestion import MacroDataIngestor, evaluate_macro_catalysts_from_snapshot
+from app.guardrails import is_proposal_expired, verify_pre_commit_guardrails
+from app.models import (
+    AgentTraceEventType,
+    AuditLogEntry,
+    BrokerOrderReceipt,
+    ExecutionProposal,
+    ProposalStatus,
+    UMKMProfile,
+    utc_now_iso,
+)
+from app.portfolio_manager import PortfolioManager, YFinancePriceProvider
+from app.csv_mapper import analyze_uploaded_csv, generate_csv_template
+from app.scenarios import apply_scenario_to_runtime, list_scenarios
+from app.solvency import assess_solvency
+
+
+class AgentRunRequest(BaseModel):
+    goal: str = Field(
+        default="Protect my UMKM's operational IDR payroll runway and hedge excess cash surplus against USD/IDR depreciation and inflation."
+    )
+    mode: Optional[str] = None
+    cap_override_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+
+
+class ProposalDecisionRequest(BaseModel):
+    reason: str = Field(default="Reviewed by UMKM treasury operator")
+
+
+class ModifyCapRequest(BaseModel):
+    max_deployed_cap_pct: float = Field(ge=0.0, le=100.0)
+    reason: str = Field(default="Operator lowered maximum deployed treasury cap")
+
+
+class DriftToggleRequest(BaseModel):
+    enabled: bool
+    drift_pct: float = Field(default=0.025, ge=0.0, le=0.50)
+
+
+class AppContext:
+    """Dependency container holding active storage, mock broker state, and cache paths."""
+
+    def __init__(
+        self,
+        data_dir: Path = RUNTIME_DATA_DIR,
+        price_cache_path: Path = PRICE_CACHE_PATH,
+        macro_cache_path: Path = MACRO_CACHE_PATH,
+    ):
+        self.data_dir = Path(data_dir)
+        self.price_cache_path = Path(price_cache_path)
+        self.macro_cache_path = Path(macro_cache_path)
+        self.storage: StorageAdapter = build_storage_adapter(base_dir=self.data_dir)
+        self.mock_broker = MockBrokerAdapter(
+            storage=self.storage,
+            price_cache_path=self.price_cache_path,
+            fee_profile=get_runtime_settings().broker_fee_profile,
+        )
+
+    def active_broker(self) -> BrokerAdapter:
+        self.mock_broker.fee_profile = get_runtime_settings().broker_fee_profile
+        return build_broker_adapter(storage=self.storage, mock_singleton=self.mock_broker)
+
+    def build_pm(self) -> PortfolioManager:
+        cfg = get_runtime_settings()
+        return PortfolioManager(
+            price_provider=YFinancePriceProvider(
+                cache_path=self.price_cache_path,
+                offline=cfg.offline_mode,
+            ),
+            offline=cfg.offline_mode,
+            storage=self.storage,
+        )
+
+
+def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
+    context = ctx or AppContext()
+    app = FastAPI(
+        title="UMKM Solvency-First Autonomous Treasury Copilot API",
+        version="2.0.0",
+        description="Tech League 2026 — 3-Bucket Solvency Firewall, Tool-Calling Agent & HITL Guardrails",
+    )
+    app.state.ctx = context
+
+    cors_raw = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173,*")
+    origins = [o.strip() for o in cors_raw.split(",") if o.strip()]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins or ["*"],
+        allow_credentials=False if "*" in origins else True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def _ctx() -> AppContext:
+        return app.state.ctx
+
+    # ----------------------------- Health & Runtime ------------------------ #
+    @app.get("/api/health")
+    def get_health() -> dict[str, Any]:
+        cfg = get_runtime_settings()
+        probe = AntigravityAnalyst(offline=cfg.offline_mode)
+        llm_ready, llm_note = probe.is_configured()
+        active_engine = (
+            "MOCK_AGENT"
+            if cfg.agent_mode.value == "MOCK"
+            else ("ANTIGRAVITY_LLM" if (cfg.agent_mode.value == "AUTO" and llm_ready) else "RULE_FALLBACK")
+        )
+        return {
+            "status": "ok",
+            "app_env": cfg.app_env,
+            "execution_mode": cfg.execution_mode.value,
+            "storage_mode": cfg.storage_mode.value,
+            "agent_mode": cfg.agent_mode.value,
+            "offline_mode": cfg.offline_mode,
+            "broker_fee_profile": cfg.broker_fee_profile.value,
+            "active_agent_engine": active_engine,
+            "llm_status_note": llm_note,
+            "simulated_drift": _ctx().mock_broker.get_drift_state(),
+            "max_slippage_pct": MAX_SLIPPAGE_PCT,
+        }
+
+    # ----------------------------- UMKM Profile & CSV ---------------------- #
+    @app.get("/api/umkm/profile")
+    def get_umkm_profile() -> dict[str, Any]:
+        c = _ctx()
+        prof = c.storage.load_umkm_profile()
+        pm = c.build_pm()
+        val = pm.valuate()
+        sol = assess_solvency(prof, pm.portfolio, val)
+        return {"profile": prof.model_dump(mode="json"), "solvency": sol.model_dump(mode="json")}
+
+    @app.put("/api/umkm/profile")
+    def update_umkm_profile(profile: UMKMProfile) -> dict[str, Any]:
+        c = _ctx()
+        updated = profile.model_copy(update={"updated_at": utc_now_iso()})
+        c.storage.save_umkm_profile(updated)
+        c.storage.append_audit_log(
+            AuditLogEntry(
+                audit_id=f"aud_{uuid.uuid4().hex[:10]}",
+                actor="HUMAN_OPERATOR",
+                action="UMKM_PROFILE_UPDATED",
+                status="SAVED",
+                summary=(
+                    f"Updated UMKM profile '{updated.business_name}': Liquid Cash Rp {updated.liquid_cash_idr:,.0f}, "
+                    f"Monthly OPEX Rp {updated.monthly_opex_idr:,.0f}, Imported COGS {updated.imported_cogs_pct:.1f}%."
+                ),
+            )
+        )
+        pm = c.build_pm()
+        val = pm.valuate()
+        sol = assess_solvency(updated, pm.portfolio, val)
+        return {"profile": updated.model_dump(mode="json"), "solvency": sol.model_dump(mode="json")}
+
+    @app.get("/api/umkm/csv-template")
+    def download_umkm_csv_template(mode: str = Query(default="simple")) -> Response:
+        clean_mode = "advanced" if mode.strip().lower() in ("advanced", "advanced_cfo", "cfo") else "simple"
+        csv_text = generate_csv_template(clean_mode)
+        filename = (
+            "umkm_treasury_template_advanced.csv"
+            if clean_mode == "advanced"
+            else "umkm_treasury_template.csv"
+        )
+        return Response(
+            content=csv_text,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @app.post("/api/umkm/upload-csv")
+    async def upload_umkm_csv(
+        request: Request,
+        file: Optional[UploadFile] = File(default=None),
+    ) -> dict[str, Any]:
+        c = _ctx()
+        try:
+            if file is not None:
+                raw_bytes = await file.read()
+                analysis = analyze_uploaded_csv(raw_bytes)
+            else:
+                body = await request.body()
+                analysis = analyze_uploaded_csv(body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        out = analysis.model_dump(mode="json")
+
+        # Stage 1 Strict Schema Fast-Path: apply immediately & return profile + solvency
+        if analysis.status == "READY_TO_APPLY":
+            parsed = analysis.extracted_profile
+            c.storage.save_umkm_profile(parsed)
+            c.storage.append_audit_log(
+                AuditLogEntry(
+                    audit_id=f"aud_{uuid.uuid4().hex[:10]}",
+                    actor="HUMAN_OPERATOR",
+                    action="UMKM_CSV_UPLOADED",
+                    status="SAVED",
+                    summary=f"Imported canonical UMKM profile '{parsed.business_name}' via STRICT CSV fast-path.",
+                )
+            )
+            pm = c.build_pm()
+            val = pm.valuate()
+            sol = assess_solvency(parsed, pm.portfolio, val)
+            out["profile"] = parsed.model_dump(mode="json")
+            out["solvency"] = sol.model_dump(mode="json")
+            return out
+
+        # Stage 2 Messy-CSV Mapper: NEVER overwrite active profile without human confirmation!
+        return out
+
+    @app.post("/api/umkm/confirm-csv")
+    def confirm_umkm_csv(payload: dict[str, Any]) -> dict[str, Any]:
+        """Persist human-confirmed/edited UMKMFinancialInput from the Smart CSV Preview Modal."""
+        c = _ctx()
+        raw_prof = payload.get("profile") if isinstance(payload.get("profile"), dict) else payload
+        parser_used = str(payload.get("parser_used", "HEURISTIC_MAPPER"))
+        detected_format = str(payload.get("detected_format", "MESSY_CSV"))
+        try:
+            confirmed = UMKMProfile.model_validate({**raw_prof, "updated_at": utc_now_iso()})
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        c.storage.save_umkm_profile(confirmed)
+        c.storage.append_audit_log(
+            AuditLogEntry(
+                audit_id=f"aud_{uuid.uuid4().hex[:10]}",
+                actor="HUMAN_OPERATOR",
+                action="UMKM_CSV_IMPORTED",
+                status="CONFIRMED",
+                summary=(
+                    f"Confirmed & imported mapped CSV ({detected_format} via {parser_used}) for "
+                    f"'{confirmed.business_name}' (Liquid Cash Rp {confirmed.liquid_cash_idr:,.0f})."
+                ),
+                metadata={"parser_used": parser_used, "detected_format": detected_format},
+            )
+        )
+        pm = c.build_pm()
+        val = pm.valuate()
+        sol = assess_solvency(confirmed, pm.portfolio, val)
+        return {
+            "status": "APPLIED",
+            "profile": confirmed.model_dump(mode="json"),
+            "solvency": sol.model_dump(mode="json"),
+        }
+
+    # ----------------------------- Demo Scenarios -------------------------- #
+    @app.get("/api/scenarios")
+    def get_scenarios() -> dict[str, Any]:
+        return {"scenarios": [s.model_dump(mode="json") for s in list_scenarios()]}
+
+    @app.post("/api/scenarios/{scenario_id}/load")
+    def load_scenario(scenario_id: str) -> dict[str, Any]:
+        c = _ctx()
+        try:
+            prof, port = apply_scenario_to_runtime(
+                scenario_id,
+                storage=c.storage,
+                price_cache_path=c.price_cache_path,
+                macro_cache_path=c.macro_cache_path,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        # Reset simulated drift when loading a clean scenario preset
+        c.mock_broker.set_simulated_drift(False)
+
+        c.storage.append_audit_log(
+            AuditLogEntry(
+                audit_id=f"aud_{uuid.uuid4().hex[:10]}",
+                actor="SCENARIO_INJECTOR",
+                action="SCENARIO_LOADED",
+                status="READY",
+                summary=f"Loaded synthetic scenario '{scenario_id}' ({prof.business_name}).",
+                metadata={"scenario_id": scenario_id},
+            )
+        )
+        pm = c.build_pm()
+        val = pm.valuate()
+        sol = assess_solvency(prof, port, val)
+        return {
+            "scenario_id": scenario_id,
+            "profile": prof.model_dump(mode="json"),
+            "portfolio": port.model_dump(mode="json"),
+            "valuation": val.model_dump(mode="json"),
+            "solvency": sol.model_dump(mode="json"),
+        }
+
+    # ----------------------------- Portfolio & Macro ----------------------- #
+    @app.get("/api/portfolio")
+    def get_portfolio() -> dict[str, Any]:
+        c = _ctx()
+        prof = c.storage.load_umkm_profile()
+        pm = c.build_pm()
+        tickers = set(pm.portfolio.holdings.keys()) | set(ASSET_REGISTRY.keys())
+        for m in TRANSLATION_TABLE.values():
+            tickers.add(m["primary"])
+        quotes, fx = pm.fetch_prices(tickers)
+        val = pm.valuate(prices=quotes, fx=fx)
+        sol = assess_solvency(prof, pm.portfolio, val)
+        return {
+            "portfolio": pm.portfolio.model_dump(mode="json"),
+            "valuation": val.model_dump(mode="json"),
+            "solvency": sol.model_dump(mode="json"),
+        }
+
+    @app.get("/api/macro")
+    def get_macro() -> dict[str, Any]:
+        c = _ctx()
+        cfg = get_runtime_settings()
+        ingestor = MacroDataIngestor(offline=cfg.offline_mode, cache_path=c.macro_cache_path)
+        snap = ingestor.fetch_all()
+        cats = evaluate_macro_catalysts_from_snapshot(snap)
+        return {
+            "snapshot": snap.model_dump(mode="json"),
+            "catalysts": [cat.model_dump(mode="json") for cat in cats],
+        }
+
+    # ----------------------------- Agent Execution & SSE ------------------- #
+    @app.post("/api/agent/run")
+    def run_agent(req: AgentRunRequest = AgentRunRequest()) -> dict[str, Any]:
+        c = _ctx()
+        orchestrator = TreasuryAgentOrchestrator(
+            storage=c.storage,
+            price_cache_path=c.price_cache_path,
+            macro_cache_path=c.macro_cache_path,
+        )
+        result = orchestrator.run(
+            user_goal=req.goal,
+            mode_override=req.mode,
+            cap_override_pct=req.cap_override_pct,
+        )
+        return {
+            "run_id": result.run_id,
+            "agent_engine": result.agent_engine,
+            "fallback_reason": result.fallback_reason,
+            "proposal": result.proposal.model_dump(mode="json"),
+            "events": [e.model_dump(mode="json") for e in result.events],
+        }
+
+    @app.get("/api/agent/runs/latest")
+    def get_latest_agent_run() -> dict[str, Any]:
+        c = _ctx()
+        run_id = c.storage.get_latest_run_id()
+        if not run_id:
+            return {"run_id": None, "events": []}
+        events = c.storage.get_trace_events(run_id)
+        return {"run_id": run_id, "events": [e.model_dump(mode="json") for e in events]}
+
+    @app.get("/api/agent/runs/{run_id}")
+    def get_agent_run(run_id: str) -> dict[str, Any]:
+        c = _ctx()
+        events = c.storage.get_trace_events(run_id)
+        return {"run_id": run_id, "events": [e.model_dump(mode="json") for e in events]}
+
+    @app.get("/api/agent/runs/{run_id}/stream")
+    async def stream_agent_run(run_id: str) -> StreamingResponse:
+        """SSE stream delivering ordered AgentTraceEvents for the Glass-Box Trace UI."""
+        c = _ctx()
+
+        async def _event_generator():
+            sent_seqs: set[int] = set()
+            # Deliver all persisted events and watch briefly for terminal/HITL state
+            for _ in range(15):
+                events = c.storage.get_trace_events(run_id)
+                terminal_seen = False
+                for ev in events:
+                    if ev.seq not in sent_seqs:
+                        sent_seqs.add(ev.seq)
+                        payload = json.dumps(ev.model_dump(mode="json"), ensure_ascii=False)
+                        yield f"event: trace\ndata: {payload}\n\n"
+                    if ev.event_type in (
+                        AgentTraceEventType.HITL_PAUSE,
+                        AgentTraceEventType.EXECUTED,
+                        AgentTraceEventType.ABORTED,
+                        AgentTraceEventType.ERROR,
+                    ):
+                        terminal_seen = True
+                if terminal_seen or events:
+                    break
+                await asyncio.sleep(0.1)
+            done_payload = json.dumps({"run_id": run_id, "total_events": len(sent_seqs)})
+            yield f"event: done\ndata: {done_payload}\n\n"
+
+        return StreamingResponse(
+            _event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    # ----------------------------- Proposals & HITL Actions ---------------- #
+    def _refresh_expired_proposals(c: AppContext) -> list[ExecutionProposal]:
+        proposals = c.storage.list_proposals(limit=25)
+        refreshed: list[ExecutionProposal] = []
+        for p in proposals:
+            if p.status == ProposalStatus.PENDING_APPROVAL and is_proposal_expired(p):
+                def _expire(cur: ExecutionProposal) -> tuple[ExecutionProposal, bool]:
+                    if cur.status == ProposalStatus.PENDING_APPROVAL and is_proposal_expired(cur):
+                        upd = cur.model_copy(
+                            update={
+                                "status": ProposalStatus.EXPIRED,
+                                "decided_at": utc_now_iso(),
+                                "decision_note": "Auto-expired after TTL window elapsed without human approval.",
+                            }
+                        )
+                        return upd, True
+                    return cur, False
+
+                upd_p, changed = c.storage.mutate_proposal_atomic(p.proposal_id, _expire)
+                if changed:
+                    c.storage.append_audit_log(
+                        AuditLogEntry(
+                            audit_id=f"aud_{uuid.uuid4().hex[:10]}",
+                            actor="GUARDRAIL_ENGINE",
+                            action="PROPOSAL_EXPIRED",
+                            proposal_id=upd_p.proposal_id,
+                            run_id=upd_p.run_id,
+                            status=ProposalStatus.EXPIRED.value,
+                            summary=f"Proposal {upd_p.proposal_id} auto-expired past {upd_p.expires_at}.",
+                        )
+                    )
+                refreshed.append(upd_p)
+            else:
+                refreshed.append(p)
+        return refreshed
+
+    @app.get("/api/proposals")
+    def get_proposals() -> dict[str, Any]:
+        c = _ctx()
+        items = _refresh_expired_proposals(c)
+        return {"proposals": [p.model_dump(mode="json") for p in items]}
+
+    @app.post("/api/proposals/{proposal_id}/approve")
+    def approve_proposal(
+        proposal_id: str,
+        req: ProposalDecisionRequest = ProposalDecisionRequest(),
+    ) -> dict[str, Any]:
+        """
+        Atomically approve & execute a staged HITL proposal:
+        1. Idempotency check: if already EXECUTED, return existing receipts with zero duplicate orders.
+        2. Pre-commit TTL, price drift (>1.0%), and live Bucket 1 solvency re-check.
+        3. Execute SELL -> BUY orders via active BrokerAdapter, persist receipts, update portfolio & IDR cash.
+        """
+        c = _ctx()
+        broker = c.active_broker()
+
+        def _atomic_approve(current: ExecutionProposal) -> tuple[ExecutionProposal, dict[str, Any]]:
+            # 1. Idempotency replay
+            if current.status == ProposalStatus.EXECUTED:
+                return current, {"idempotent_replay": True, "aborted": False}
+
+            if current.status != ProposalStatus.PENDING_APPROVAL:
+                raise ValueError(f"Proposal '{proposal_id}' is in terminal state '{current.status.value}'.")
+
+            # Gather live/mock quotes for pre-commit guardrail re-check
+            executable = [ins for ins in current.instructions if ins.action in ("BUY", "SELL")]
+            live_quotes: dict[str, float] = {}
+            for ins in executable:
+                sym = ins.pluang_ticker.upper()
+                q = broker.get_quote(sym)
+                live_quotes[sym] = float(q["mid_price"])
+            try:
+                live_quotes["IDR=X"] = float(broker.get_quote("IDR=X")["mid_price"])
+            except Exception:
+                live_quotes["IDR=X"] = current.usd_idr_snapshot
+
+            live_profile = c.storage.load_umkm_profile()
+            live_portfolio = c.storage.load_portfolio()
+
+            verdict = verify_pre_commit_guardrails(
+                proposal=current,
+                live_quotes=live_quotes,
+                current_profile=live_profile,
+                current_portfolio=live_portfolio,
+                max_slippage_pct=MAX_SLIPPAGE_PCT,
+            )
+            emitter = TraceEmitter(run_id=current.run_id, storage=c.storage)
+
+            if not verdict.passed:
+                emitter.emit(
+                    AgentTraceEventType.GUARDRAIL_CHECK,
+                    f"Pre-Commit Guardrail Blocked Execution ({verdict.status.value})",
+                    verdict.reason,
+                    payload={"checks": verdict.checks, "max_drift_pct": verdict.max_observed_drift_pct},
+                )
+                emitter.emit(
+                    AgentTraceEventType.ABORTED,
+                    f"Commit Aborted Safely: {verdict.status.value}",
+                    verdict.reason,
+                    payload={"proposal_id": current.proposal_id, "status": verdict.status.value},
+                )
+                aborted_prop = current.model_copy(
+                    update={
+                        "status": verdict.status,
+                        "guardrail_checks": current.guardrail_checks + verdict.checks,
+                        "decided_at": utc_now_iso(),
+                        "decision_note": verdict.reason,
+                    }
+                )
+                return aborted_prop, {
+                    "idempotent_replay": False,
+                    "aborted": True,
+                    "abort_reason": verdict.reason,
+                }
+
+            emitter.emit(
+                AgentTraceEventType.GUARDRAIL_CHECK,
+                "Pre-Commit Guardrails Passed (TTL, Slippage <= 1.0%, Solvency Floor Intact)",
+                " | ".join(verdict.checks),
+                payload={"checks": verdict.checks, "max_drift_pct": verdict.max_observed_drift_pct},
+            )
+
+            # Execute SELL -> BUY through active BrokerAdapter with idempotency_key
+            ordered_exec = [i for i in executable if i.action == "SELL"] + [
+                i for i in executable if i.action == "BUY"
+            ]
+            receipts: list[BrokerOrderReceipt] = []
+            for ins in ordered_exec:
+                receipt = broker.place_order(ins, idempotency_key=current.idempotency_key)
+                receipts.append(receipt)
+
+            # Mutate portfolio & UMKM liquid IDR cash if executable trades ran
+            if ordered_exec:
+                pm = c.build_pm()
+                fx = live_quotes.get("IDR=X") or current.usd_idr_snapshot
+                extra_usd = abs(current.idr_cash_delta) / fx if current.idr_cash_delta < 0 else 0.0
+                recall_usd = current.idr_cash_delta / fx if current.idr_cash_delta > 0 else 0.0
+                pm.apply_executions(
+                    ordered_exec,
+                    proposal_id=current.proposal_id,
+                    extra_usd_from_idr=extra_usd,
+                    recall_usd_to_idr=recall_usd,
+                )
+                if abs(current.idr_cash_delta) > 1e-2:
+                    new_liquid_idr = max(0.0, round(live_profile.liquid_cash_idr + current.idr_cash_delta, 2))
+                    c.storage.save_umkm_profile(
+                        live_profile.model_copy(update={"liquid_cash_idr": new_liquid_idr, "updated_at": utc_now_iso()})
+                    )
+
+            executed_prop = current.model_copy(
+                update={
+                    "status": ProposalStatus.EXECUTED,
+                    "broker_mode": broker.mode_name,
+                    "guardrail_checks": current.guardrail_checks + verdict.checks,
+                    "receipts": receipts,
+                    "decided_at": utc_now_iso(),
+                    "decision_note": req.reason,
+                }
+            )
+            emitter.emit(
+                AgentTraceEventType.EXECUTED,
+                f"HITL Approved & Committed ({len(receipts)} orders via {broker.mode_name})",
+                (
+                    f"Orders committed cleanly under idempotency key '{current.idempotency_key}'."
+                    if receipts
+                    else "Confirmed HOLD decision — zero broker turnover incurred."
+                ),
+                payload={
+                    "proposal_id": current.proposal_id,
+                    "receipt_ids": [r.order_id for r in receipts],
+                    "broker_mode": broker.mode_name,
+                },
+            )
+            return executed_prop, {"idempotent_replay": False, "aborted": False}
+
+        try:
+            updated_prop, meta = c.storage.mutate_proposal_atomic(proposal_id, _atomic_approve)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (RuntimeError, PermissionError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if not meta["idempotent_replay"]:
+            c.storage.append_audit_log(
+                AuditLogEntry(
+                    audit_id=f"aud_{uuid.uuid4().hex[:10]}",
+                    actor="GUARDRAIL_ENGINE" if meta["aborted"] else "HUMAN_OPERATOR",
+                    action="PROPOSAL_ABORTED" if meta["aborted"] else "PROPOSAL_APPROVED_EXECUTED",
+                    proposal_id=updated_prop.proposal_id,
+                    run_id=updated_prop.run_id,
+                    status=updated_prop.status.value,
+                    summary=(
+                        meta.get("abort_reason", "Aborted by pre-commit guardrail")
+                        if meta["aborted"]
+                        else f"Approved and executed {len(updated_prop.receipts)} orders via {updated_prop.broker_mode}."
+                    ),
+                    metadata={
+                        "receipt_ids": [r.order_id for r in updated_prop.receipts],
+                        "idempotency_key": updated_prop.idempotency_key,
+                    },
+                )
+            )
+
+        return {
+            "proposal": updated_prop.model_dump(mode="json"),
+            "idempotent_replay": meta["idempotent_replay"],
+            "aborted": meta["aborted"],
+        }
+
+    @app.post("/api/proposals/{proposal_id}/reject")
+    def reject_proposal(
+        proposal_id: str,
+        req: ProposalDecisionRequest = ProposalDecisionRequest(reason="Rejected by human operator"),
+    ) -> dict[str, Any]:
+        c = _ctx()
+
+        def _atomic_reject(current: ExecutionProposal) -> tuple[ExecutionProposal, bool]:
+            if current.status == ProposalStatus.REJECTED:
+                return current, False
+            if current.status != ProposalStatus.PENDING_APPROVAL:
+                raise ValueError(f"Cannot reject proposal in state '{current.status.value}'.")
+            upd = current.model_copy(
+                update={
+                    "status": ProposalStatus.REJECTED,
+                    "decided_at": utc_now_iso(),
+                    "decision_note": req.reason,
+                }
+            )
+            emitter = TraceEmitter(run_id=current.run_id, storage=c.storage)
+            emitter.emit(
+                AgentTraceEventType.ABORTED,
+                "Proposal Rejected by Human Operator",
+                f"Reason: {req.reason} — zero broker mutations performed.",
+                payload={"proposal_id": current.proposal_id, "reason": req.reason},
+            )
+            return upd, True
+
+        try:
+            updated_prop, changed = c.storage.mutate_proposal_atomic(proposal_id, _atomic_reject)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        if changed:
+            c.storage.append_audit_log(
+                AuditLogEntry(
+                    audit_id=f"aud_{uuid.uuid4().hex[:10]}",
+                    actor="HUMAN_OPERATOR",
+                    action="PROPOSAL_REJECTED",
+                    proposal_id=updated_prop.proposal_id,
+                    run_id=updated_prop.run_id,
+                    status=ProposalStatus.REJECTED.value,
+                    summary=f"Operator rejected proposal {updated_prop.proposal_id}: {req.reason}",
+                )
+            )
+        return {"proposal": updated_prop.model_dump(mode="json")}
+
+    @app.post("/api/proposals/{proposal_id}/modify-cap")
+    def modify_proposal_cap(proposal_id: str, req: ModifyCapRequest) -> dict[str, Any]:
+        """Mark existing proposal MODIFIED and re-run deterministic rebalancer with lower human risk cap."""
+        c = _ctx()
+
+        def _mark_modified(current: ExecutionProposal) -> tuple[ExecutionProposal, str]:
+            if current.status != ProposalStatus.PENDING_APPROVAL:
+                raise ValueError(f"Cannot modify cap on proposal in state '{current.status.value}'.")
+            upd = current.model_copy(
+                update={
+                    "status": ProposalStatus.MODIFIED,
+                    "decided_at": utc_now_iso(),
+                    "decision_note": f"Superseded by human cap override ({req.max_deployed_cap_pct:.1f}%): {req.reason}",
+                }
+            )
+            return upd, current.user_goal
+
+        try:
+            old_prop, goal = c.storage.mutate_proposal_atomic(proposal_id, _mark_modified)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        c.storage.append_audit_log(
+            AuditLogEntry(
+                audit_id=f"aud_{uuid.uuid4().hex[:10]}",
+                actor="HUMAN_OPERATOR",
+                action="PROPOSAL_MODIFY_CAP",
+                proposal_id=old_prop.proposal_id,
+                run_id=old_prop.run_id,
+                status=ProposalStatus.MODIFIED.value,
+                summary=f"Operator overrode deployed exposure cap to {req.max_deployed_cap_pct:.1f}%.",
+                metadata={"max_deployed_cap_pct": req.max_deployed_cap_pct},
+            )
+        )
+
+        orchestrator = TreasuryAgentOrchestrator(
+            storage=c.storage,
+            price_cache_path=c.price_cache_path,
+            macro_cache_path=c.macro_cache_path,
+        )
+        rerun = orchestrator.run(
+            user_goal=f"{goal} [Human Cap Override: max {req.max_deployed_cap_pct:.1f}% deployed]",
+            cap_override_pct=req.max_deployed_cap_pct,
+        )
+        return {
+            "superseded_proposal_id": old_prop.proposal_id,
+            "run_id": rerun.run_id,
+            "proposal": rerun.proposal.model_dump(mode="json"),
+            "events": [e.model_dump(mode="json") for e in rerun.events],
+        }
+
+    # ----------------------------- Demo Slippage Drift Simulator ----------- #
+    @app.get("/api/demo/drift")
+    def get_demo_drift() -> dict[str, Any]:
+        return _ctx().mock_broker.get_drift_state()
+
+    @app.post("/api/demo/drift")
+    def set_demo_drift(req: DriftToggleRequest) -> dict[str, Any]:
+        c = _ctx()
+        state = c.mock_broker.set_simulated_drift(req.enabled, req.drift_pct)
+        c.storage.append_audit_log(
+            AuditLogEntry(
+                audit_id=f"aud_{uuid.uuid4().hex[:10]}",
+                actor="HUMAN_OPERATOR",
+                action="DEMO_DRIFT_TOGGLED",
+                status="ENABLED" if req.enabled else "DISABLED",
+                summary=(
+                    f"Simulated Mock Broker slippage drift set to {req.drift_pct * 100:+.2f}% "
+                    f"({'ACTIVE — next Approve will test ABORTED_DRIFT guardrail' if req.enabled else 'OFF'})."
+                ),
+            )
+        )
+        return state
+
+    # ----------------------------- Audit Log ------------------------------- #
+    @app.get("/api/audit-log")
+    def get_audit_log(limit: int = 100) -> dict[str, Any]:
+        entries = _ctx().storage.list_audit_logs(limit=limit)
+        return {"entries": [e.model_dump(mode="json") for e in entries]}
+
+    return app
+
+
+app = create_app()

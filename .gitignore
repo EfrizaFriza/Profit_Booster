@@ -1,0 +1,33 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Python virtual environment & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime local storage & caches (never commit live user balances)
+portfolio.json
+portfolio.json.bak
+user_assets.json
+cache/
+backend/data/
+
+# Legacy local planning scratchpad
+Implementation_Plan/
+
+# Frontend build & dependencies
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# OS / IDE artifacts
+.DS_Store
+Thumbs.db
+*.log

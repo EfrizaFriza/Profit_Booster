@@ -1,0 +1,267 @@
+{
+  "default_scenario_id": "preset_1_roastery_hedge",
+  "scenarios": [
+    {
+      "scenario_id": "preset_1_roastery_hedge",
+      "title": "Preset 1 — Import-Heavy Coffee Roastery",
+      "subtitle": "Strong IDR surplus + USD/IDR spike to Rp 18,400 -> Global Sovereign & FX Bracket Proposal",
+      "badge": "PROACTIVE HEDGE",
+      "expected_outcome": "PROACTIVE_HEDGE",
+      "description": "Bandung specialty roastery importing 68% USD-linked Arabica beans holds Rp 210M cash (Rp 85M above its Rp 125M IDR Runway Firewall) while USD/IDR surges +4.12% to Rp 18,400 and US 10Y yields hit 4.99% (Japan 10Y JGB 2.70%, USDJPY 161.6).",
+      "umkm_profile": {
+        "profile_id": "umkm-roastery-01",
+        "business_name": "Kopi Nusantara Roastery (Bandung)",
+        "sector": "F&B / Specialty Coffee Manufacturing",
+        "liquid_cash_idr": 210000000.0,
+        "monthly_opex_idr": 45000000.0,
+        "payables_30d_idr": 20000000.0,
+        "revenue_stddev_idr": 10000000.0,
+        "imported_cogs_pct": 68.0,
+        "target_runway_months": 2.0,
+        "volatility_buffer_k": 1.5,
+        "cash_sweep_months": 1.0,
+        "max_crypto_pct_bucket3": 12.0
+      },
+      "portfolio": {
+        "cash_usd": 450.0,
+        "cash_idr": 0.0,
+        "holdings": {
+          "QQQ": { "units": 1.8, "avg_cost": 495.0 },
+          "BTC": { "units": 0.012, "avg_cost": 74000.0 },
+          "SGOV": { "units": 3.0, "avg_cost": 100.1 },
+          "GLD": { "units": 0.8, "avg_cost": 320.0 }
+        },
+        "trade_history": []
+      },
+      "prices": {
+        "SGOV": 100.35,
+        "STIP": 100.80,
+        "GLD": 336.50,
+        "UUP": 29.40,
+        "FXY": 58.20,
+        "FXF": 101.12,
+        "IGOV": 39.28,
+        "QQQ": 525.00,
+        "BTC-USD": 84200.00,
+        "SHY": 82.40,
+        "ETH-USD": 3180.00,
+        "USDT-USD": 1.00,
+        "RDPU": 1.00,
+        "IDR=X": 18400.00
+      },
+      "macro_overrides": {
+        "cpi": {
+          "yoy_pct": 3.74,
+          "mom_pct": 0.39,
+          "prev_yoy_pct": 3.48,
+          "index_level": 336.85,
+          "as_of": "2026-11"
+        },
+        "treasury_10y": {
+          "yield_pct": 4.99,
+          "change_1m_bp": 42.0,
+          "japan_10y_jgb_pct": 2.70,
+          "usdjpy": 161.60,
+          "as_of": "2026-12-18"
+        },
+        "fedwatch": {
+          "effective_rate": 4.38,
+          "front_month_implied_rate": 4.39,
+          "next_meeting": "2027-01-27",
+          "post_meeting_rate": 4.46,
+          "expected_change_bp": 8.0,
+          "p_cut_25bp": 0.0,
+          "p_hike_25bp": 0.32,
+          "p_pause": 0.68,
+          "method": "post-meeting 02/2027 contract (meeting late in month)"
+        },
+        "bi_jisdor": {
+          "bi_rate_pct": 6.25,
+          "jisdor_usd_idr": 18400.0,
+          "usd_idr_chg_30d_pct": 4.12,
+          "bi_fed_spread_bp": 187.0,
+          "usdjpy": 161.60,
+          "japan_10y_jgb_pct": 2.70,
+          "as_of": "2026-12-18"
+        },
+        "bps_cpi_id": {
+          "ihk_yoy_pct": 3.24,
+          "ihk_mom_pct": 0.36,
+          "volatile_food_yoy_pct": 5.55,
+          "as_of": "2026-11",
+          "target_band": "2.5% +/- 1.0%"
+        },
+        "econ_calendar": {
+          "next_fomc_date": "2027-01-27",
+          "hours_to_fomc": 936.0,
+          "next_bi_rdg_date": "2027-01-20",
+          "hours_to_bi_rdg": 768.0,
+          "event_volatility_window": false,
+          "skipped_non_rate_sessions": ["2027-10-27"]
+        }
+      }
+    },
+    {
+      "scenario_id": "preset_2_equipment_recall",
+      "title": "Preset 2 — Urgent Rp20M+ Equipment Failure",
+      "subtitle": "Sudden IDR cash drop breaches Bucket 1 -> RUNWAY_BREACH + Market Emergency Recall",
+      "badge": "RUNWAY BREACH",
+      "expected_outcome": "EMERGENCY_RECALL",
+      "description": "Solo textile workshop suffered an emergency boiler & loom repair draining cash to Rp 78M (Rp 26M below its Rp 104M Operational Runway Firewall). Circuit breaker blocks all BUYs and liquidates legacy RDPU & lowest-friction holdings via MARKET orders back to IDR.",
+      "umkm_profile": {
+        "profile_id": "umkm-tekstil-02",
+        "business_name": "CV Tekstil Mandiri (Solo)",
+        "sector": "Light Manufacturing / Garment & Dyeing",
+        "liquid_cash_idr": 78000000.0,
+        "monthly_opex_idr": 38000000.0,
+        "payables_30d_idr": 16000000.0,
+        "revenue_stddev_idr": 8000000.0,
+        "imported_cogs_pct": 35.0,
+        "target_runway_months": 2.0,
+        "volatility_buffer_k": 1.5,
+        "cash_sweep_months": 1.0,
+        "max_crypto_pct_bucket3": 12.0
+      },
+      "portfolio": {
+        "cash_usd": 150.0,
+        "cash_idr": 0.0,
+        "holdings": {
+          "RDPU": { "units": 350.0, "avg_cost": 1.00 },
+          "BTC": { "units": 0.008, "avg_cost": 72000.0 },
+          "SGOV": { "units": 10.0, "avg_cost": 100.1 },
+          "GLD": { "units": 2.0, "avg_cost": 325.0 }
+        },
+        "trade_history": []
+      },
+      "prices": {
+        "SGOV": 100.35,
+        "STIP": 100.80,
+        "GLD": 336.50,
+        "UUP": 29.40,
+        "FXY": 58.20,
+        "FXF": 101.12,
+        "IGOV": 39.28,
+        "QQQ": 525.00,
+        "BTC-USD": 84200.00,
+        "SHY": 82.40,
+        "ETH-USD": 3180.00,
+        "USDT-USD": 1.00,
+        "RDPU": 1.00,
+        "IDR=X": 18100.00
+      },
+      "macro_overrides": {
+        "cpi": {
+          "yoy_pct": 3.15,
+          "mom_pct": 0.22,
+          "prev_yoy_pct": 3.18,
+          "index_level": 335.20,
+          "as_of": "2026-11"
+        },
+        "treasury_10y": {
+          "yield_pct": 4.82,
+          "change_1m_bp": 14.0,
+          "japan_10y_jgb_pct": 2.66,
+          "usdjpy": 160.80,
+          "as_of": "2026-12-18"
+        },
+        "bi_jisdor": {
+          "bi_rate_pct": 6.25,
+          "jisdor_usd_idr": 18100.0,
+          "usd_idr_chg_30d_pct": 0.95,
+          "bi_fed_spread_bp": 187.0,
+          "as_of": "2026-12-18"
+        }
+      }
+    },
+    {
+      "scenario_id": "preset_3_calm_hold",
+      "title": "Preset 3 — Calm Market Week",
+      "subtitle": "Minor drift inside no-trade band -> Anti-Churn HOLD (0 Trades Needed)",
+      "badge": "NO-CHURN HOLD",
+      "expected_outcome": "HOLD_NO_ACTION",
+      "description": "Surabaya spice packager sits cleanly at its Rp 112M IDR Runway Firewall with its existing global sovereign/FX hedge already within 1.0% of Neutral regime targets. Anti-churn gate blocks zero-EV turnover.",
+      "umkm_profile": {
+        "profile_id": "umkm-rempah-03",
+        "business_name": "PT Rempah Sejahtera (Surabaya)",
+        "sector": "Agribusiness / Domestic Spice Packaging",
+        "liquid_cash_idr": 112000000.0,
+        "monthly_opex_idr": 42000000.0,
+        "payables_30d_idr": 16000000.0,
+        "revenue_stddev_idr": 8000000.0,
+        "imported_cogs_pct": 20.0,
+        "target_runway_months": 2.0,
+        "volatility_buffer_k": 1.5,
+        "cash_sweep_months": 1.0,
+        "max_crypto_pct_bucket3": 12.0
+      },
+      "portfolio": {
+        "cash_usd": 310.0,
+        "cash_idr": 0.0,
+        "holdings": {
+          "SGOV": { "units": 9.0, "avg_cost": 100.1 },
+          "UUP": { "units": 15.2, "avg_cost": 28.9 },
+          "GLD": { "units": 2.3, "avg_cost": 328.0 },
+          "QQQ": { "units": 1.15, "avg_cost": 505.0 }
+        },
+        "trade_history": []
+      },
+      "prices": {
+        "SGOV": 100.35,
+        "STIP": 100.80,
+        "GLD": 336.50,
+        "UUP": 29.40,
+        "FXY": 58.20,
+        "FXF": 101.12,
+        "IGOV": 39.28,
+        "QQQ": 525.00,
+        "BTC-USD": 84200.00,
+        "SHY": 82.40,
+        "ETH-USD": 3180.00,
+        "USDT-USD": 1.00,
+        "RDPU": 1.00,
+        "IDR=X": 17950.00
+      },
+      "macro_overrides": {
+        "cpi": {
+          "yoy_pct": 2.68,
+          "mom_pct": 0.18,
+          "prev_yoy_pct": 2.72,
+          "index_level": 333.40,
+          "as_of": "2026-11"
+        },
+        "treasury_10y": {
+          "yield_pct": 4.65,
+          "change_1m_bp": 4.0,
+          "japan_10y_jgb_pct": 2.55,
+          "usdjpy": 159.40,
+          "as_of": "2026-12-18"
+        },
+        "fedwatch": {
+          "effective_rate": 4.38,
+          "front_month_implied_rate": 4.37,
+          "next_meeting": "2027-01-27",
+          "post_meeting_rate": 4.34,
+          "expected_change_bp": -4.0,
+          "p_cut_25bp": 0.16,
+          "p_hike_25bp": 0.0,
+          "p_pause": 0.84,
+          "method": "post-meeting 02/2027 contract (meeting late in month)"
+        },
+        "bi_jisdor": {
+          "bi_rate_pct": 6.25,
+          "jisdor_usd_idr": 17950.0,
+          "usd_idr_chg_30d_pct": 0.18,
+          "bi_fed_spread_bp": 187.0,
+          "as_of": "2026-12-18"
+        },
+        "bps_cpi_id": {
+          "ihk_yoy_pct": 2.48,
+          "ihk_mom_pct": 0.12,
+          "volatile_food_yoy_pct": 3.10,
+          "as_of": "2026-11",
+          "target_band": "2.5% +/- 1.0%"
+        }
+      }
+    }
+  ]
+}

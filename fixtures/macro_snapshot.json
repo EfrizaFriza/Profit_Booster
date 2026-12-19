@@ -1,0 +1,126 @@
+{
+  "treasury_10y": {
+    "value": {
+      "yield_pct": 4.99,
+      "change_1m_bp": 42.0,
+      "japan_10y_jgb_pct": 2.70,
+      "usdjpy": 161.60,
+      "as_of": "2026-12-18"
+    },
+    "fetched_at": "2026-12-19T06:00:00+07:00",
+    "source_url": "https://fred.stlouisfed.org/series/DGS10"
+  },
+  "cpi": {
+    "value": {
+      "yoy_pct": 3.74,
+      "mom_pct": 0.39,
+      "prev_yoy_pct": 3.48,
+      "index_level": 336.85,
+      "as_of": "2026-11"
+    },
+    "fetched_at": "2026-12-19T06:00:00+07:00",
+    "source_url": "https://fred.stlouisfed.org/series/CPIAUCSL"
+  },
+  "fed_funds": {
+    "value": {
+      "effective_rate": 4.38,
+      "as_of": "2026-12-18"
+    },
+    "fetched_at": "2026-12-19T06:00:00+07:00",
+    "source_url": "https://fred.stlouisfed.org/series/DFF"
+  },
+  "cot": {
+    "value": {
+      "gold": {
+        "label": "Gold (COMEX)",
+        "as_of": "2026-12-15",
+        "noncommercial_net": 236400,
+        "wow_change": 14200,
+        "open_interest": 438900,
+        "cot_index_52w": 78.5
+      },
+      "sp500": {
+        "label": "E-mini S&P 500 (CME)",
+        "as_of": "2026-12-15",
+        "noncommercial_net": -118500,
+        "wow_change": -11400,
+        "open_interest": 1912000,
+        "cot_index_52w": 28.4
+      }
+    },
+    "fetched_at": "2026-12-19T06:00:00+07:00",
+    "source_url": "https://www.cftc.gov/MarketReports/CommitmentsofTraders"
+  },
+  "fed_press": {
+    "value": [
+      {
+        "title": "Federal Reserve issues FOMC statement holding target range steady amid sticky core inflation",
+        "date": "Wed, 9 Dec 2026 19:00:00 GMT",
+        "link": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261209a.htm"
+      },
+      {
+        "title": "Federal Reserve announces tentative 2027 FOMC meeting schedule",
+        "date": "Fri, 20 Nov 2026 16:00:00 GMT",
+        "link": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261120a.htm"
+      }
+    ],
+    "fetched_at": "2026-12-19T06:00:00+07:00",
+    "source_url": "https://www.federalreserve.gov/feeds/press_monetary.xml"
+  },
+  "fedwatch": {
+    "value": {
+      "effective_rate": 4.38,
+      "front_month_implied_rate": 4.39,
+      "next_meeting": "2027-01-27",
+      "post_meeting_rate": 4.46,
+      "expected_change_bp": 8.0,
+      "p_cut_25bp": 0.0,
+      "p_hike_25bp": 0.32,
+      "p_pause": 0.68,
+      "method": "post-meeting 02/2027 contract (meeting late in month)",
+      "contracts_used": {
+        "2026-12": 95.61,
+        "2027-01": 95.59,
+        "2027-02": 95.54
+      }
+    },
+    "fetched_at": "2026-12-19T06:00:00+07:00",
+    "source_url": "https://www.cmegroup.com/markets/interest-rates/cme-fedwatch-tool.html"
+  },
+  "bps_cpi_id": {
+    "value": {
+      "ihk_yoy_pct": 3.24,
+      "ihk_mom_pct": 0.36,
+      "volatile_food_yoy_pct": 5.55,
+      "as_of": "2026-11",
+      "target_band": "2.5% +/- 1.0%"
+    },
+    "fetched_at": "2026-12-19T06:00:00+07:00",
+    "source_url": "https://webapi.bps.go.id/v1/api"
+  },
+  "bi_jisdor": {
+    "value": {
+      "bi_rate_pct": 6.25,
+      "jisdor_usd_idr": 18400.0,
+      "usd_idr_chg_30d_pct": 4.12,
+      "bi_fed_spread_bp": 187.0,
+      "usdjpy": 161.60,
+      "japan_10y_jgb_pct": 2.70,
+      "as_of": "2026-12-18"
+    },
+    "fetched_at": "2026-12-19T06:00:00+07:00",
+    "source_url": "https://www.bi.go.id/id/statistik/informasi-kurs/jisdor"
+  },
+  "econ_calendar": {
+    "value": {
+      "next_fomc_date": "2027-01-27",
+      "hours_to_fomc": 936.0,
+      "next_bi_rdg_date": "2027-01-20",
+      "hours_to_bi_rdg": 768.0,
+      "event_volatility_window": false,
+      "skipped_non_rate_sessions": ["2027-10-27"]
+    },
+    "fetched_at": "2026-12-19T06:00:00+07:00",
+    "source_url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+  }
+}

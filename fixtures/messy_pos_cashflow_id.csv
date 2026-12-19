@@ -1,0 +1,13 @@
+Tgl Transaksi,Kategori Pos,Pemasukan (Rp),Pengeluaran (Rp),Saldo Rekening,Catatan Transaksi,Kode Cabang
+2026-10-05,Penjualan Grosir & Kafe,"Rp 62.000.000",0,"Rp 162.000.000",Omzet minggu pertama Oktober,BDG-01
+2026-10-12,Pembelian Bahan Impor USD,0,"Rp 26.000.000","Rp 136.000.000",Impor biji kopi & filter USD,BDG-01
+2026-10-25,Gaji & Operasional Bulanan,0,"Rp 18.000.000","Rp 118.000.000",Payroll & listrik Oktober,BDG-01
+2026-10-28,Penjualan Retail QRIS,"Rp 28.000.000",0,"Rp 146.000.000",Settlement QRIS Oktober,BDG-01
+2026-11-06,Penjualan Grosir & Kafe,"Rp 48.000.000",0,"Rp 194.000.000",Omzet awal November,BDG-01
+2026-11-15,Pembelian Bahan Impor USD,0,"Rp 24.000.000","Rp 170.000.000",Pelunasan invoice bahan baku USD,BDG-01
+2026-11-26,Gaji & Operasional Bulanan,0,"Rp 19.000.000","Rp 151.000.000",Payroll & sewa November,BDG-01
+2026-11-29,Penjualan Retail QRIS,"Rp 22.000.000",0,"Rp 173.000.000",Settlement QRIS November,BDG-01
+2026-12-07,Penjualan Grosir & Kafe,"Rp 74.000.000",0,"Rp 247.000.000",Lonjakan pesanan akhir tahun,BDG-01
+2026-12-14,Pembelian Bahan Impor USD,0,"Rp 30.000.000","Rp 217.000.000",Restock green bean USD,BDG-01
+2026-12-18,Gaji & Operasional Bulanan,0,"Rp 21.000.000","Rp 196.000.000",Payroll & utilitas Desember,BDG-01
+2026-12-18,Tagihan Hutang Supplier 30 Hari,0,0,"Rp 196.000.000","Invoice jatuh tempo bulan depan: Rp 14.000.000",BDG-01
