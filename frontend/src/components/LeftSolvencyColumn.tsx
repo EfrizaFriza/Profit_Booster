@@ -444,7 +444,7 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
                 <label className="block text-[11px] text-slate-400 mb-1">1. Liquid Cash (IDR)</label>
                 <input
                   type="number"
-                  step="1000000"
+                  step="1"
                   min="0"
                   value={draft.liquid_cash_idr}
                   onChange={(e) => handleField('liquid_cash_idr', e.target.value)}
@@ -455,7 +455,7 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
                 <label className="block text-[11px] text-slate-400 mb-1">2. Monthly OPEX (IDR)</label>
                 <input
                   type="number"
-                  step="1000000"
+                  step="1"
                   min="100000"
                   value={draft.monthly_opex_idr}
                   onChange={(e) => handleField('monthly_opex_idr', e.target.value)}
@@ -468,7 +468,7 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
                 </label>
                 <input
                   type="number"
-                  step="1000000"
+                  step="1"
                   min="0"
                   value={draft.payables_30d_idr}
                   onChange={(e) => handleField('payables_30d_idr', e.target.value)}
@@ -481,7 +481,7 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
                 </label>
                 <input
                   type="number"
-                  step="1000000"
+                  step="1"
                   min="0"
                   value={draft.revenue_stddev_idr}
                   onChange={(e) => handleField('revenue_stddev_idr', e.target.value)}
@@ -526,7 +526,7 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
                       <input
                         type="number"
                         min="0"
-                        step="1000000"
+                        step="1"
                         value={adv.accounts_receivable_30d_idr}
                         onChange={(e) =>
                           updateAdv({
@@ -580,7 +580,7 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
                       <input
                         type="number"
                         min="0"
-                        step="1000000"
+                        step="1"
                         value={adv.min_bank_covenant_idr}
                         onChange={(e) =>
                           updateAdv({
@@ -597,7 +597,7 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
                       <input
                         type="number"
                         min="0"
-                        step="1000000"
+                        step="1"
                         value={adv.scheduled_90d_outflows_idr}
                         onChange={(e) =>
                           updateAdv({
@@ -855,7 +855,7 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
           <div className="grid grid-cols-2 gap-2 text-[11px]">
             {[
               {
-                label: 'BI JISDOR',
+                label: macro.bi_jisdor.stale ? 'BI JISDOR (Cached)' : 'BI JISDOR',
                 val: macro.bi_jisdor.value?.jisdor_usd_idr
                   ? formatIdr(macro.bi_jisdor.value.jisdor_usd_idr)
                   : 'N/A',
@@ -878,10 +878,14 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
                 dp: macro.cpi,
               },
               {
-                label: 'UST 10Y / JGB',
+                label: 'UST 10Y / JGB 10Y',
                 val:
                   macro.treasury_10y.value?.yield_pct !== undefined
-                    ? `${macro.treasury_10y.value.yield_pct.toFixed(2)}%`
+                    ? `${macro.treasury_10y.value.yield_pct.toFixed(2)}%${
+                        macro.treasury_10y.value?.japan_10y_jgb_pct !== undefined
+                          ? ` / ${Number(macro.treasury_10y.value.japan_10y_jgb_pct).toFixed(2)}%`
+                          : ''
+                      }`
                     : 'N/A',
                 dp: macro.treasury_10y,
               },

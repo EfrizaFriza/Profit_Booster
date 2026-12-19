@@ -504,6 +504,7 @@ class ProposalStatus(str, Enum):
     EXECUTED = "EXECUTED"
     REJECTED = "REJECTED"
     MODIFIED = "MODIFIED"
+    SUPERSEDED = "SUPERSEDED"
     EXPIRED = "EXPIRED"
     ABORTED_DRIFT = "ABORTED_DRIFT"
     ABORTED_SOLVENCY = "ABORTED_SOLVENCY"
@@ -548,13 +549,18 @@ class BrokerOrderReceipt(BaseModel):
     side: Literal["BUY", "SELL"]
     order_type: Literal["MARKET", "LIMIT"] = "LIMIT"
     order_class: Literal["SIMPLE", "BRACKET"] = "SIMPLE"
-    bracket_mode: Literal["NATIVE_BRACKET", "SYNTHETIC_GUARDRAIL", "NONE"] = "NONE"
+    bracket_mode: Literal["NATIVE_BRACKET", "NATIVE_OCO", "SYNTHETIC_GUARDRAIL", "NONE"] = "NONE"
     limit_price: Optional[float] = None
     stop_loss_price: Optional[float] = None
     take_profit_price: Optional[float] = None
     child_stop_loss_id: Optional[str] = None
     child_take_profit_id: Optional[str] = None
-    bracket_status: Literal["ARMED", "NONE"] = "NONE"
+    bracket_status: Literal["ARMED", "PENDING_ENTRY_FILL", "FALLBACK_SYNTHETIC", "NONE"] = "NONE"
+    execution_venue: str = "MOCK_SIMULATOR"
+    external_order_id: Optional[str] = None
+    external_order_list_id: Optional[str] = None
+    client_order_id: Optional[str] = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
     requested_units: float
     filled_units: float
     mid_price_usd: float
@@ -566,7 +572,7 @@ class BrokerOrderReceipt(BaseModel):
     tax_pph_usd: float = 0.0
     exchange_fee_usd: float = 0.0
     spread_cost_usd: float = 0.0
-    status: Literal["FILLED", "TICKET_READY", "REJECTED"]
+    status: Literal["FILLED", "OPEN", "TICKET_READY", "REJECTED"]
     executed_at: str = Field(default_factory=utc_now_iso)
     manual_ticket: Optional[dict[str, Any]] = None
 

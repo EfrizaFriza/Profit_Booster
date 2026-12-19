@@ -76,7 +76,7 @@ export const TopScenarioBar: React.FC<Props> = ({
               title="Active Broker Execution Adapter"
             >
               <Activity className="h-3.5 w-3.5" />
-              BROKER: {health?.execution_mode ?? 'MOCK'}
+              BROKER: {health?.broker_label ?? health?.execution_mode ?? 'MOCK'}
             </span>
 
             <span

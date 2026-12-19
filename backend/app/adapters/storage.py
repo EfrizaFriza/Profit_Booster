@@ -36,6 +36,7 @@ from app.models import (
     AuditLogEntry,
     ExecutionProposal,
     Portfolio,
+    ProposalStatus,
     UMKMProfile,
 )
 
@@ -145,8 +146,26 @@ class JsonStorageAdapter:
     def save_proposal(self, proposal: ExecutionProposal) -> None:
         with self._lock:
             store = self._load_all_proposals_unlocked()
+            if proposal.status == ProposalStatus.PENDING_APPROVAL:
+                for pid, raw in list(store.items()):
+                    if pid != proposal.proposal_id and raw.get("status") == ProposalStatus.PENDING_APPROVAL.value:
+                        raw["status"] = ProposalStatus.SUPERSEDED.value
+                        raw["decision_note"] = f"Superseded by newer proposal {proposal.proposal_id}"
             store[proposal.proposal_id] = proposal.model_dump(mode="json")
             _write_json_atomic(self.proposals_path, store)
+
+    def supersede_pending_proposals(self, reason: str = "Superseded by scenario switch") -> int:
+        with self._lock:
+            store = self._load_all_proposals_unlocked()
+            count = 0
+            for raw in store.values():
+                if raw.get("status") == ProposalStatus.PENDING_APPROVAL.value:
+                    raw["status"] = ProposalStatus.SUPERSEDED.value
+                    raw["decision_note"] = reason
+                    count += 1
+            if count:
+                _write_json_atomic(self.proposals_path, store)
+            return count
 
     def get_proposal(self, proposal_id: str) -> Optional[ExecutionProposal]:
         with self._lock:

@@ -22,16 +22,23 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
+import math
 import os
+import re
 import threading
 import time
 import urllib.parse
 import uuid
+from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Optional, Protocol
 
 from app.config import (
     ASSET_REGISTRY,
+    BINANCE_TESTNET_URL_PREFIX,
+    binance_testnet_configured,
+    get_binance_symbol_map,
     DEFAULT_FALLBACK_USDIDR,
     HTTP_TIMEOUT_SEC,
     PRICE_CACHE_PATH,
@@ -43,7 +50,9 @@ from app.config import (
 )
 from app.friction import calculate_net_execution, resolve_fee_schedule
 from app.models import BrokerOrderReceipt, ExecutionResult, TradeInstruction, utc_now_iso
-from app.portfolio_manager import _load_json
+from app.portfolio_manager import YFinancePriceProvider, _load_json
+
+log = logging.getLogger(__name__)
 
 
 class BrokerAdapter(Protocol):
@@ -83,6 +92,10 @@ class MockBrokerAdapter:
     """
 
     mode_name = "MOCK"
+    venue_label = "MOCK_SIMULATOR"
+
+    def _base_price(self, sym: str) -> float:
+        return _lookup_cached_price(sym, cache_path=self.price_cache_path)
 
     def __init__(
         self,
@@ -125,7 +138,7 @@ class MockBrokerAdapter:
 
     def get_quote(self, symbol: str) -> dict[str, Any]:
         sym = symbol.upper()
-        base_px = _lookup_cached_price(sym, cache_path=self.price_cache_path)
+        base_px = self._base_price(sym)
         is_fx = sym in ("IDR=X", "USDIDR")
         mid_px = base_px
         if self._simulated_drift_enabled and not is_fx:
@@ -196,6 +209,7 @@ class MockBrokerAdapter:
                 child_stop_loss_id=child_sl_id,
                 child_take_profit_id=child_tp_id,
                 bracket_status="ARMED" if has_exit_legs else "NONE",
+                execution_venue=self.venue_label,
                 requested_units=instruction.units,
                 filled_units=round(instruction.units if instruction.order_class == "BRACKET" else exec_res.units, 8),
                 mid_price_usd=exec_res.mid_price,
@@ -752,6 +766,527 @@ class IndodaxAdapter:
         )
 
 
+class BrokerOrderError(RuntimeError):
+    """Clean descriptive broker-side or pre-flight order rejection."""
+
+    def __init__(self, message: str, code: Optional[int] = None):
+        super().__init__(message)
+        self.code = code
+
+
+class BinanceTestnetAdapter:
+    """
+    Binance Spot **Testnet** adapter (pure ``httpx`` + HMAC-SHA256; no third-party SDK).
+
+    Safety: refuses any base URL that is not ``https://testnet.binance.vision`` (never real money).
+    Supports MARKET/LIMIT entries and attaches a native OCO (``POST /api/v3/orderList/oco``)
+    take-profit / stop-loss pair once a BUY is filled, degrading gracefully to a synthetic
+    guardrail when the entry is resting or the OCO leg is rejected.
+    """
+
+    mode_name = "BINANCE_TESTNET"
+    venue = "BINANCE_SPOT_TESTNET"
+    RECV_WINDOW_MS = 10000
+    _CID_RE = re.compile(r"^[.A-Z:/a-z0-9_-]{1,36}$")
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        api_secret: Optional[str] = None,
+        base_url: Optional[str] = None,
+        symbol_map: Optional[dict[str, str]] = None,
+        client: Optional[Any] = None,
+        fee_profile: BrokerProfile = BrokerProfile.MOCK,
+    ):
+        self.api_key = (api_key if api_key is not None else os.getenv("BINANCE_TESTNET_API_KEY", "")).strip()
+        self.api_secret = (
+            api_secret if api_secret is not None else os.getenv("BINANCE_TESTNET_API_SECRET", "")
+        ).strip()
+        self.base_url = (
+            base_url or os.getenv("BINANCE_TESTNET_BASE_URL") or BINANCE_TESTNET_URL_PREFIX
+        ).strip().rstrip("/")
+        if not self.base_url.startswith(BINANCE_TESTNET_URL_PREFIX):
+            raise ValueError(
+                f"BinanceTestnetAdapter strictly targets {BINANCE_TESTNET_URL_PREFIX}; refused URL '{self.base_url}'."
+            )
+        self.symbol_map = {k.upper(): v.upper() for k, v in (symbol_map or get_binance_symbol_map()).items()}
+        self.fee_profile = fee_profile
+        self._injected_client = client is not None
+        self._client = client
+        self._time_offset_ms: Optional[int] = None
+        self._filters: dict[str, dict[str, Decimal]] = {}
+
+    # ------------------------------ plumbing ------------------------------ #
+    @property
+    def configured(self) -> bool:
+        return bool(self.api_key and self.api_secret)
+
+    def _http(self) -> Any:
+        if self._client is None:
+            import httpx
+
+            self._client = httpx.Client(timeout=10.0)
+        return self._client
+
+    def _ensure_online(self) -> None:
+        if not self._injected_client and get_runtime_settings().offline_mode:
+            raise RuntimeError("Cannot call Binance Testnet API while OFFLINE_MODE=true.")
+
+    def sign(self, query_string: str) -> str:
+        return hmac.new(self.api_secret.encode("utf-8"), query_string.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def _sync_time(self) -> int:
+        local_ms = int(time.time() * 1000)
+        data = self._request("GET", "/api/v3/time")
+        self._time_offset_ms = int(data["serverTime"]) - local_ms
+        return self._time_offset_ms
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        params: Optional[dict[str, Any]] = None,
+        signed: bool = False,
+        _retried: bool = False,
+    ) -> Any:
+        self._ensure_online()
+        params = {k: str(v) for k, v in (params or {}).items() if v is not None}
+        headers: dict[str, str] = {}
+        if signed:
+            if not self.configured:
+                raise BrokerOrderError("BINANCE_TESTNET_API_KEY / BINANCE_TESTNET_API_SECRET are not configured.")
+            if self._time_offset_ms is None:
+                self._sync_time()
+            params["timestamp"] = str(int(time.time() * 1000) + int(self._time_offset_ms or 0))
+            params["recvWindow"] = str(self.RECV_WINDOW_MS)
+            query = urllib.parse.urlencode(params)
+            query += "&signature=" + self.sign(query)
+            headers["X-MBX-APIKEY"] = self.api_key
+        else:
+            query = urllib.parse.urlencode(params)
+        url = f"{self.base_url}{path}" + (f"?{query}" if query else "")
+        try:
+            resp = self._http().request(method, url, headers=headers)
+        except Exception as exc:  # network / timeout
+            raise BrokerOrderError(f"Binance Testnet request failed: {type(exc).__name__}: {exc}") from exc
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {"code": -1, "msg": resp.text[:200]}
+        if isinstance(data, dict) and isinstance(data.get("code"), int) and data["code"] < 0:
+            if data["code"] == -1021 and signed and not _retried:
+                self._sync_time()
+                return self._request(method, path, {k: v for k, v in params.items() if k not in ("timestamp", "recvWindow", "signature")}, signed=True, _retried=True)
+            raise BrokerOrderError(f"Binance {data['code']}: {data.get('msg', 'error')}", code=data["code"])
+        if resp.status_code >= 400:
+            raise BrokerOrderError(f"Binance HTTP {resp.status_code}: {str(data)[:200]}")
+        return data
+
+    def ping(self) -> dict[str, Any]:
+        data = self._request("GET", "/api/v3/time")
+        return {"server_time": data.get("serverTime")}
+
+    # ----------------------- filters & quantization ------------------------ #
+    def resolve_pair(self, symbol: str) -> str:
+        s = symbol.upper()
+        return self.symbol_map.get(s, s if s.endswith("USDT") else "")
+
+    def supports(self, symbol: str) -> bool:
+        return bool(self.resolve_pair(symbol))
+
+    def symbol_filters(self, symbol: str) -> dict[str, Decimal]:
+        pair = self.resolve_pair(symbol)
+        if not pair:
+            raise BrokerOrderError(f"Symbol '{symbol}' is not mapped to a Binance Testnet pair.")
+        if pair in self._filters:
+            return self._filters[pair]
+        data = self._request("GET", "/api/v3/exchangeInfo", {"symbol": pair})
+        syms = data.get("symbols") or []
+        if not syms:
+            raise BrokerOrderError(f"Binance exchangeInfo returned no symbol for {pair}.")
+        out = {"tickSize": Decimal("0.01"), "stepSize": Decimal("0.00001"), "minQty": Decimal("0"), "minNotional": Decimal("0")}
+        for f in syms[0].get("filters", []):
+            ft = f.get("filterType")
+            if ft == "PRICE_FILTER":
+                out["tickSize"] = Decimal(str(f["tickSize"]))
+            elif ft == "LOT_SIZE":
+                out["stepSize"] = Decimal(str(f["stepSize"]))
+                out["minQty"] = Decimal(str(f["minQty"]))
+            elif ft in ("NOTIONAL", "MIN_NOTIONAL"):
+                out["minNotional"] = Decimal(str(f.get("minNotional", "0")))
+        self._filters[pair] = out
+        return out
+
+    @staticmethod
+    def _fmt(value: Decimal, step: Decimal) -> str:
+        exp = min(0, step.normalize().as_tuple().exponent)  # type: ignore[operator]
+        return format(value.quantize(Decimal(1).scaleb(exp)), "f")
+
+    def quantize_qty(self, symbol: str, qty: float | str | Decimal) -> str:
+        step = self.symbol_filters(symbol)["stepSize"]
+        q = (Decimal(str(qty)) / step).to_integral_value(rounding=ROUND_FLOOR) * step
+        return self._fmt(q, step)
+
+    def quantize_price(self, symbol: str, price: float | str | Decimal) -> str:
+        tick = self.symbol_filters(symbol)["tickSize"]
+        p = (Decimal(str(price)) / tick).to_integral_value(rounding=ROUND_HALF_UP) * tick
+        return self._fmt(p, tick)
+
+    def client_order_id(self, idempotency_key: str, symbol: str, leg: str = "E") -> str:
+        digest = hashlib.sha256(f"{idempotency_key}|{symbol.upper()}|{leg}".encode("utf-8")).hexdigest()[:16]
+        cid = f"tc_{digest}_{re.sub(r'[^A-Za-z0-9]', '', symbol)[:6]}_{leg}"[:36]
+        assert self._CID_RE.match(cid), cid
+        return cid
+
+    # ------------------------------- reads --------------------------------- #
+    def get_account_balances(self) -> dict[str, Any]:
+        acc = self._request("GET", "/api/v3/account", signed=True)
+        balances: dict[str, float] = {}
+        for b in acc.get("balances", []):
+            total = float(b.get("free", 0) or 0) + float(b.get("locked", 0) or 0)
+            if total > 0:
+                balances[str(b["asset"])] = total
+        return {"broker": "BINANCE_TESTNET", "balances": balances, "cash_usd": balances.get("USDT", 0.0)}
+
+    def get_quote(self, symbol: str) -> dict[str, Any]:
+        sym = symbol.upper()
+        pair = self.resolve_pair(sym)
+        if not pair:
+            px = _lookup_cached_price(sym)
+            return {"symbol": sym, "mid_price": px, "bid": px, "ask": px, "spread_bps": 0.0, "source": "reference_cache"}
+        t = self._request("GET", "/api/v3/ticker/bookTicker", {"symbol": pair})
+        bid, ask = float(t["bidPrice"]), float(t["askPrice"])
+        mid = (bid + ask) / 2.0
+        return {
+            "symbol": sym,
+            "pair": pair,
+            "mid_price": mid,
+            "bid": bid,
+            "ask": ask,
+            "spread_bps": round((ask - bid) / mid * 10000.0, 4) if mid else 0.0,
+            "source": "BINANCE_TESTNET",
+        }
+
+    def _prepare(self, ins: TradeInstruction) -> dict[str, Any]:
+        sym = ins.pluang_ticker.upper()
+        pair = self.resolve_pair(sym)
+        if not pair:
+            raise BrokerOrderError(f"Symbol '{sym}' cannot be executed on Binance Testnet (mapped: {list(self.symbol_map)}).")
+        f = self.symbol_filters(sym)
+        qty_str = self.quantize_qty(sym, ins.units)
+        qty = Decimal(qty_str)
+        if qty <= 0 or qty < f["minQty"]:
+            raise BrokerOrderError(f"{pair}: quantized qty {qty_str} is below minQty {f['minQty']}.")
+        price_str: Optional[str] = None
+        if ins.order_type == "LIMIT" and ins.limit_price:
+            price_str = self.quantize_price(sym, ins.limit_price)
+            ref = Decimal(price_str)
+        else:
+            ref = Decimal(str(self.get_quote(sym)["ask"]))
+        if qty * ref < f["minNotional"]:
+            raise BrokerOrderError(f"{pair}: notional {qty * ref:.4f} is below minNotional {f['minNotional']}.")
+        return {"sym": sym, "pair": pair, "qty": qty_str, "price": price_str, "ref": ref}
+
+    def preview_order(self, instruction: TradeInstruction) -> ExecutionResult:
+        prep = self._prepare(instruction)
+        mid_px = float(self.get_quote(prep["sym"])["mid_price"])
+        if instruction.action == "BUY":
+            return calculate_net_execution(
+                "BUY", AssetClass.CRYPTO, mid_px, gross_cash=instruction.total_value, broker_profile=self.fee_profile
+            )
+        return calculate_net_execution(
+            "SELL", AssetClass.CRYPTO, mid_px, units=float(prep["qty"]), broker_profile=self.fee_profile
+        )
+
+    # ------------------------------- writes -------------------------------- #
+    def _attach_oco(self, ins: TradeInstruction, sym: str, pair: str, filled_qty: str, cid: str) -> dict[str, Optional[str]]:
+        last = Decimal(str(self.get_quote(sym)["mid_price"]))
+        tp = Decimal(self.quantize_price(sym, ins.take_profit_price or 0))
+        sl_stop = Decimal(self.quantize_price(sym, ins.stop_loss_price or 0))
+        sl_limit = Decimal(self.quantize_price(sym, (ins.stop_loss_price or 0) * 0.995))
+        if tp <= last:
+            raise BrokerOrderError(f"take-profit {tp} is not above last price {last}.")
+        if sl_stop >= last:
+            raise BrokerOrderError(f"stop-loss {sl_stop} is not below last price {last}.")
+        res = self._request(
+            "POST",
+            "/api/v3/orderList/oco",
+            {
+                "symbol": pair,
+                "side": "SELL",
+                "quantity": filled_qty,
+                "listClientOrderId": self.client_order_id(cid, sym, "O"),
+                "aboveType": "LIMIT_MAKER",
+                "abovePrice": self.quantize_price(sym, tp),
+                "belowType": "STOP_LOSS_LIMIT",
+                "belowStopPrice": self.quantize_price(sym, sl_stop),
+                "belowPrice": self.quantize_price(sym, sl_limit),
+                "belowTimeInForce": "GTC",
+            },
+            signed=True,
+        )
+        tp_id = sl_id = None
+        for rep in res.get("orderReports", []):
+            if rep.get("type") == "LIMIT_MAKER":
+                tp_id = str(rep.get("orderId"))
+            elif rep.get("type") == "STOP_LOSS_LIMIT":
+                sl_id = str(rep.get("orderId"))
+        orders = res.get("orders", [])
+        if tp_id is None and len(orders) >= 1:
+            tp_id = str(orders[0].get("orderId"))
+        if sl_id is None and len(orders) >= 2:
+            sl_id = str(orders[1].get("orderId"))
+        return {"list_id": str(res.get("orderListId")), "tp_id": tp_id, "sl_id": sl_id}
+
+    def place_order(self, instruction: TradeInstruction, idempotency_key: str) -> BrokerOrderReceipt:
+        if instruction.action not in ("BUY", "SELL"):
+            raise BrokerOrderError(f"Cannot place broker order for non-executable action '{instruction.action}'.")
+        prep = self._prepare(instruction)
+        sym, pair = prep["sym"], prep["pair"]
+        cid = self.client_order_id(idempotency_key, sym, "E")
+        preview = self.preview_order(instruction)
+
+        params: dict[str, Any] = {
+            "symbol": pair,
+            "side": instruction.action,
+            "quantity": prep["qty"],
+            "newClientOrderId": cid,
+            "newOrderRespType": "FULL",
+        }
+        if prep["price"] is not None:
+            params.update({"type": "LIMIT", "timeInForce": "GTC", "price": prep["price"]})
+        else:
+            params["type"] = "MARKET"
+        try:
+            res = self._request("POST", "/api/v3/order", params, signed=True)
+        except BrokerOrderError as exc:
+            if exc.code == -2010 and "duplicate" in str(exc).lower():
+                res = self._request(
+                    "GET", "/api/v3/order", {"symbol": pair, "origClientOrderId": cid}, signed=True
+                )
+            else:
+                raise
+
+        status = str(res.get("status", "NEW"))
+        exec_qty = Decimal(str(res.get("executedQty", "0") or "0"))
+        quote_qty = Decimal(str(res.get("cummulativeQuoteQty", "0") or "0"))
+        avg_px = float(quote_qty / exec_qty) if exec_qty > 0 else float(prep["price"] or prep["ref"])
+
+        meta: dict[str, Any] = {"binance_status": status, "symbol_pair": pair}
+        bracket_mode = instruction.bracket_mode
+        bracket_status = "NONE"
+        tp_id = sl_id = list_id = None
+        wants_bracket = (
+            instruction.action == "BUY"
+            and instruction.stop_loss_price is not None
+            and instruction.take_profit_price is not None
+        )
+        if wants_bracket:
+            if status == "FILLED":
+                try:
+                    filled_qty = self.quantize_qty(sym, exec_qty)
+                    oco = self._attach_oco(instruction, sym, pair, filled_qty, idempotency_key)
+                    tp_id, sl_id, list_id = oco["tp_id"], oco["sl_id"], oco["list_id"]
+                    bracket_mode, bracket_status = "NATIVE_OCO", "ARMED"
+                except BrokerOrderError as exc:
+                    bracket_mode, bracket_status = "SYNTHETIC_GUARDRAIL", "FALLBACK_SYNTHETIC"
+                    meta["oco_fallback_reason"] = str(exc)
+            else:
+                bracket_mode, bracket_status = "SYNTHETIC_GUARDRAIL", "PENDING_ENTRY_FILL"
+                meta["oco_fallback_reason"] = f"Entry order is {status}; OCO exits are armed only after a fill."
+
+        return BrokerOrderReceipt(
+            order_id=str(res.get("orderId")),
+            idempotency_key=cid,
+            broker_mode=self.mode_name,
+            symbol=sym,
+            side=instruction.action,  # type: ignore[arg-type]
+            order_type=instruction.order_type,
+            order_class=instruction.order_class,
+            bracket_mode=bracket_mode,  # type: ignore[arg-type]
+            limit_price=instruction.limit_price,
+            stop_loss_price=instruction.stop_loss_price,
+            take_profit_price=instruction.take_profit_price,
+            child_stop_loss_id=sl_id,
+            child_take_profit_id=tp_id,
+            bracket_status=bracket_status,  # type: ignore[arg-type]
+            execution_venue=self.venue,
+            external_order_id=str(res.get("orderId")),
+            external_order_list_id=list_id,
+            client_order_id=str(res.get("clientOrderId", cid)),
+            metadata=meta,
+            requested_units=instruction.units,
+            filled_units=float(exec_qty),
+            mid_price_usd=preview.mid_price,
+            fill_price_usd=round(avg_px, 6),
+            gross_usd=round(float(quote_qty) if quote_qty > 0 else preview.gross_value, 4),
+            net_usd=round(preview.net_value, 4),
+            fee_usd=round(preview.fee_usd, 4),
+            tax_ppn_usd=round(preview.tax_ppn_usd, 4),
+            tax_pph_usd=round(preview.tax_pph_usd, 4),
+            exchange_fee_usd=round(preview.exchange_fee_usd, 4),
+            spread_cost_usd=round(preview.spread_cost_usd, 4),
+            status="FILLED" if status == "FILLED" else "OPEN",
+            executed_at=utc_now_iso(),
+        )
+
+    def get_order_status(self, order_id: str, symbol: Optional[str] = None) -> Optional[BrokerOrderReceipt]:
+        pairs = [self.resolve_pair(symbol)] if symbol else sorted(set(self.symbol_map.values()))
+        for pair in pairs:
+            try:
+                d = self._request("GET", "/api/v3/order", {"symbol": pair, "orderId": order_id}, signed=True)
+            except BrokerOrderError as exc:
+                if exc.code == -2013:  # order does not exist on this pair
+                    continue
+                raise
+            qty = float(d.get("executedQty", 0) or 0)
+            cq = float(d.get("cummulativeQuoteQty", 0) or 0)
+            px = cq / qty if qty else float(d.get("price", 0) or 0)
+            return BrokerOrderReceipt(
+                order_id=str(d.get("orderId")),
+                idempotency_key=str(d.get("clientOrderId", "")),
+                broker_mode=self.mode_name,
+                symbol=pair.replace("USDT", ""),
+                side=str(d.get("side", "BUY")).upper(),  # type: ignore[arg-type]
+                requested_units=float(d.get("origQty", 0) or 0),
+                filled_units=qty,
+                mid_price_usd=px,
+                fill_price_usd=px,
+                gross_usd=cq,
+                net_usd=cq,
+                fee_usd=0.0,
+                execution_venue=self.venue,
+                external_order_id=str(d.get("orderId")),
+                client_order_id=str(d.get("clientOrderId", "")),
+                status="FILLED" if d.get("status") == "FILLED" else "OPEN",
+                executed_at=utc_now_iso(),
+            )
+        return None
+
+
+class LiveQuotedPaperAdapter(MockBrokerAdapter):
+    """
+    Paper-fills global ETFs at live yfinance quotes (cache fallback flagged ``stale``) when
+    ``OFFLINE_MODE=false``; static fixture quotes otherwise. Shares order/idempotency state and
+    the drift-simulator toggle with the ``MockBrokerAdapter`` singleton so the UI keeps working.
+    """
+
+    mode_name = "LIVE_QUOTED_ETF_PAPER"
+    venue_label = "LIVE_QUOTED_ETF_PAPER"
+
+    def __init__(self, *args: Any, drift_source: Optional[MockBrokerAdapter] = None, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._drift_source = drift_source
+        if drift_source is not None:
+            self._orders_by_id = drift_source._orders_by_id
+            self._orders_by_idempotency = drift_source._orders_by_idempotency
+            self._lock = drift_source._lock
+        self._last_stale = False
+
+    def _sync_drift(self) -> None:
+        if self._drift_source is not None:
+            self._simulated_drift_enabled = self._drift_source._simulated_drift_enabled
+            self._simulated_drift_pct = self._drift_source._simulated_drift_pct
+
+    def _base_price(self, sym: str) -> float:
+        self._last_stale = False
+        if get_runtime_settings().offline_mode or sym in ("IDR=X", "USDIDR"):
+            return super()._base_price(sym)
+        info = ASSET_REGISTRY.get(sym)
+        yf_sym = info["yf_symbol"] if info else sym
+        try:
+            provider = YFinancePriceProvider(cache_path=self.price_cache_path, offline=False)
+            px, src = provider([yf_sym])[yf_sym]
+            self._last_stale = src != "live"
+            return float(px)
+        except Exception as exc:
+            log.warning("Live quote failed for %s (%s); using cached price.", sym, exc)
+            self._last_stale = True
+            return super()._base_price(sym)
+
+    def get_quote(self, symbol: str) -> dict[str, Any]:
+        self._sync_drift()
+        q = super().get_quote(symbol)
+        q["stale"] = self._last_stale
+        q["source"] = "live_yfinance" if not self._last_stale and not get_runtime_settings().offline_mode else q["source"]
+        return q
+
+    def get_drift_state(self) -> dict[str, Any]:
+        self._sync_drift()
+        return super().get_drift_state()
+
+
+class HybridBrokerAdapter:
+    """Routes BINANCE_SYMBOL_MAP assets (BTC/ETH) to Binance Spot Testnet and all ETFs to the paper engine."""
+
+    mode_name = "HYBRID_BINANCE_TESTNET"
+
+    def __init__(
+        self,
+        binance_adapter: Optional[BinanceTestnetAdapter],
+        etf_paper_adapter: LiveQuotedPaperAdapter,
+        degraded_reason: Optional[str] = None,
+    ):
+        self.binance_adapter = binance_adapter
+        self.etf_paper_adapter = etf_paper_adapter
+        self.degraded_reason = degraded_reason
+        self._crypto_symbols = set((binance_adapter.symbol_map if binance_adapter else get_binance_symbol_map()))
+
+    def _is_crypto(self, symbol: str) -> bool:
+        return symbol.upper() in self._crypto_symbols
+
+    def _route(self, symbol: str) -> Any:
+        if self._is_crypto(symbol) and self.binance_adapter is not None and self.degraded_reason is None:
+            return self.binance_adapter
+        return self.etf_paper_adapter
+
+    def get_account_balances(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"broker": self.mode_name, "etf_paper": self.etf_paper_adapter.get_account_balances()}
+        if self.binance_adapter is not None and self.degraded_reason is None:
+            try:
+                out["binance_testnet"] = self.binance_adapter.get_account_balances()
+            except Exception as exc:
+                out["binance_testnet"] = {"error": str(exc)}
+        else:
+            out["binance_testnet"] = {"degraded": self.degraded_reason}
+        return out
+
+    def get_quote(self, symbol: str) -> dict[str, Any]:
+        return self._route(symbol).get_quote(symbol)
+
+    def preview_order(self, instruction: TradeInstruction) -> ExecutionResult:
+        return self._route(instruction.pluang_ticker).preview_order(instruction)
+
+    def place_order(self, instruction: TradeInstruction, idempotency_key: str) -> BrokerOrderReceipt:
+        adapter = self._route(instruction.pluang_ticker)
+        receipt = adapter.place_order(instruction, idempotency_key)
+        if adapter is self.etf_paper_adapter and self._is_crypto(instruction.pluang_ticker):
+            receipt = receipt.model_copy(update={"execution_venue": "MOCK_SIMULATOR_FALLBACK"})
+        return receipt.model_copy(update={"broker_mode": self.mode_name})
+
+    def get_order_status(self, order_id: str, symbol: Optional[str] = None) -> Optional[BrokerOrderReceipt]:
+        if str(order_id).startswith("mock_") or self.binance_adapter is None or self.degraded_reason:
+            return self.etf_paper_adapter.get_order_status(order_id)
+        return self.binance_adapter.get_order_status(order_id, symbol)
+
+
+def broker_label_for_mode(mode: ExecutionMode, degraded: Optional[str] = None) -> str:
+    if mode is ExecutionMode.HYBRID_BINANCE_TESTNET:
+        base = "HYBRID: BINANCE TESTNET + LIVE ETF PAPER"
+        return f"{base} (DEGRADED: MOCK CRYPTO)" if degraded else base
+    if mode is ExecutionMode.BINANCE_TESTNET:
+        return "BINANCE SPOT TESTNET"
+    return mode.value
+
+
+def binance_degraded_reason() -> Optional[str]:
+    if get_runtime_settings().offline_mode:
+        return "OFFLINE_MODE=true blocks Binance Testnet calls"
+    if not binance_testnet_configured():
+        return "BINANCE_TESTNET_API_KEY / BINANCE_TESTNET_API_SECRET missing"
+    return None
+
+
 def build_broker_adapter(
     storage: Optional[Any] = None,
     mock_singleton: Optional[MockBrokerAdapter] = None,
@@ -765,4 +1300,21 @@ def build_broker_adapter(
         return AlpacaPaperAdapter()
     if cfg.execution_mode is ExecutionMode.INDODAX_LIVE:
         return IndodaxAdapter()
+    if cfg.execution_mode is ExecutionMode.BINANCE_TESTNET:
+        reason = binance_degraded_reason()
+        if reason:
+            log.warning("BINANCE_TESTNET requested but %s; falling back to MOCK.", reason)
+            return mock_singleton or MockBrokerAdapter(storage=storage, fee_profile=cfg.broker_fee_profile)
+        return BinanceTestnetAdapter()
+    if cfg.execution_mode is ExecutionMode.HYBRID_BINANCE_TESTNET:
+        etf = LiveQuotedPaperAdapter(
+            storage=storage,
+            price_cache_path=mock_singleton.price_cache_path if mock_singleton else PRICE_CACHE_PATH,
+            fee_profile=cfg.broker_fee_profile,
+            drift_source=mock_singleton,
+        )
+        reason = binance_degraded_reason()
+        if reason:
+            log.warning("HYBRID_BINANCE_TESTNET degraded (%s); crypto legs use the mock simulator.", reason)
+        return HybridBrokerAdapter(BinanceTestnetAdapter() if not reason else None, etf, degraded_reason=reason)
     return mock_singleton or MockBrokerAdapter(storage=storage)

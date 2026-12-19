@@ -38,7 +38,14 @@ from pydantic import BaseModel, Field
 
 load_dotenv()
 
-from app.adapters.brokers import BrokerAdapter, MockBrokerAdapter, build_broker_adapter
+from app.adapters.brokers import (
+    BinanceTestnetAdapter,
+    BrokerAdapter,
+    MockBrokerAdapter,
+    binance_degraded_reason,
+    broker_label_for_mode,
+    build_broker_adapter,
+)
 from app.adapters.storage import StorageAdapter, build_storage_adapter
 from app.analyst_agent import AntigravityAnalyst, TraceEmitter, TreasuryAgentOrchestrator
 from app.config import (
@@ -48,6 +55,9 @@ from app.config import (
     PRICE_CACHE_PATH,
     RUNTIME_DATA_DIR,
     TRANSLATION_TABLE,
+    ExecutionMode,
+    binance_testnet_configured,
+    get_binance_symbol_map,
     get_runtime_settings,
 )
 from app.data_ingestion import MacroDataIngestor, evaluate_macro_catalysts_from_snapshot
@@ -161,14 +171,49 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
             "status": "ok",
             "app_env": cfg.app_env,
             "execution_mode": cfg.execution_mode.value,
+            "broker_label": broker_label_for_mode(cfg.execution_mode, binance_degraded_reason()),
+            "binance_testnet_configured": binance_testnet_configured(),
             "storage_mode": cfg.storage_mode.value,
             "agent_mode": cfg.agent_mode.value,
             "offline_mode": cfg.offline_mode,
             "broker_fee_profile": cfg.broker_fee_profile.value,
             "active_agent_engine": active_engine,
+            "configured_agent_engine": active_engine,
             "llm_status_note": llm_note,
             "simulated_drift": _ctx().mock_broker.get_drift_state(),
             "max_slippage_pct": MAX_SLIPPAGE_PCT,
+        }
+
+    # ----------------------------- Broker Routing Status ------------------- #
+    @app.get("/api/broker/status")
+    def get_broker_status() -> dict[str, Any]:
+        cfg = get_runtime_settings()
+        reason = binance_degraded_reason()
+        symbol_map = get_binance_symbol_map()
+        hybrid = cfg.execution_mode is ExecutionMode.HYBRID_BINANCE_TESTNET
+        direct = cfg.execution_mode is ExecutionMode.BINANCE_TESTNET
+        routing: dict[str, str] = {}
+        for sym in symbol_map:
+            routing[sym] = (
+                "Binance Spot Testnet" if (hybrid or direct) and not reason else "Mock Simulator"
+            )
+        if hybrid:
+            for sym in ("SGOV", "STIP", "GLD", "UUP", "FXY", "FXF", "IGOV", "QQQ", "RDPU"):
+                routing[sym] = "Live-Quoted Paper Engine"
+        connectivity: dict[str, Any] = {"tested": False}
+        if (hybrid or direct) and reason is None:
+            try:
+                connectivity = {"tested": True, "ok": True, **BinanceTestnetAdapter().ping()}
+            except Exception as exc:
+                connectivity = {"tested": True, "ok": False, "error": str(exc)}
+        return {
+            "execution_mode": cfg.execution_mode.value,
+            "broker_label": broker_label_for_mode(cfg.execution_mode, reason),
+            "offline_mode": cfg.offline_mode,
+            "binance_testnet_configured": binance_testnet_configured(),
+            "degraded_reason": reason if (hybrid or direct) else None,
+            "routing": routing,
+            "connectivity": connectivity,
         }
 
     # ----------------------------- UMKM Profile & CSV ---------------------- #
@@ -312,6 +357,9 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+        # Supersede any prior pending proposals so switching presets never leaves orphans
+        if hasattr(c.storage, "supersede_pending_proposals"):
+            c.storage.supersede_pending_proposals(f"Superseded by scenario load '{scenario_id}'")
         # Reset simulated drift when loading a clean scenario preset
         c.mock_broker.set_simulated_drift(False)
 
@@ -586,7 +634,7 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
                     recall_usd_to_idr=recall_usd,
                 )
                 if abs(current.idr_cash_delta) > 1e-2:
-                    new_liquid_idr = max(0.0, round(live_profile.liquid_cash_idr + current.idr_cash_delta, 2))
+                    new_liquid_idr = max(0.0, float(round(live_profile.liquid_cash_idr + current.idr_cash_delta)))
                     c.storage.save_umkm_profile(
                         live_profile.model_copy(update={"liquid_cash_idr": new_liquid_idr, "updated_at": utc_now_iso()})
                     )

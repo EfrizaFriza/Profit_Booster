@@ -130,7 +130,7 @@ export const CenterHitlColumn: React.FC<Props> = ({
 
   const evBadgeLabel =
     proposal?.mode === 'HOLD_NO_ACTION'
-      ? proposal.fee_summary.ev_badge_text || 'HOLD • Within No-Trade Band (0 Trades Needed)'
+      ? proposal.fee_summary.ev_badge_text || 'HOLD • No-Trade Band / Anti-Churn Gate (0 Trades)'
       : proposal?.fee_summary.ev_badge_text ||
         `EV Ratio: ${(proposal?.fee_summary.ev_ratio ?? 0).toFixed(2)}x (Min 2.50x)`;
 
@@ -549,7 +549,7 @@ export const CenterHitlColumn: React.FC<Props> = ({
                 </strong>
               </span>
               <span>
-                Est. Hedge Benefit:{' '}
+                {proposal.mode === 'EMERGENCY_RECALL' ? 'Solvency Deficit Restored:' : 'Est. Hedge Benefit:'}{' '}
                 <strong className="text-emerald-300">
                   {formatUsd(proposal.fee_summary.est_hedge_benefit_usd)}
                 </strong>{' '}
@@ -710,9 +710,42 @@ export const CenterHitlColumn: React.FC<Props> = ({
                           <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 font-bold">
                             {rec.status}
                           </span>
+                          {rec.execution_venue === 'BINANCE_SPOT_TESTNET' ? (
+                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 font-bold">
+                              BINANCE SPOT TESTNET &bull; LIVE API
+                            </span>
+                          ) : rec.execution_venue === 'LIVE_QUOTED_ETF_PAPER' ? (
+                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-200 border border-indigo-400/40 font-bold">
+                              LIVE-QUOTED ETF PAPER
+                            </span>
+                          ) : rec.execution_venue ? (
+                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-700 text-slate-300 border border-slate-600 font-bold">
+                              {rec.execution_venue.replace(/_/g, ' ')}
+                            </span>
+                          ) : null}
                         </div>
                         <span className="text-[11px] text-slate-400">{rec.executed_at}</span>
                       </div>
+
+                      {(rec.client_order_id || rec.external_order_list_id) && (
+                        <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-[10px] font-mono text-slate-400">
+                          {rec.external_order_id && (
+                            <span>
+                              Order ID: <strong className="text-slate-200">{rec.external_order_id}</strong>
+                            </span>
+                          )}
+                          {rec.client_order_id && (
+                            <span>
+                              Client ID: <strong className="text-slate-200">{rec.client_order_id}</strong>
+                            </span>
+                          )}
+                          {rec.external_order_list_id && (
+                            <span>
+                              OCO List ID: <strong className="text-cyan-300">{rec.external_order_list_id}</strong>
+                            </span>
+                          )}
+                        </div>
+                      )}
 
                       <div className="flex flex-wrap justify-between text-[11px] text-slate-300">
                         <span>
@@ -725,11 +758,14 @@ export const CenterHitlColumn: React.FC<Props> = ({
                         </span>
                       </div>
 
-                      {rec.bracket_status === 'ARMED' && (
+                      {rec.bracket_status !== 'NONE' && (
                         <div className="rounded-lg bg-slate-900 border border-indigo-500/30 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
                           <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/40">
-                            BRACKET ARMED ({rec.bracket_mode})
+                            BRACKET {rec.bracket_status.replace(/_/g, ' ')} ({rec.bracket_mode})
                           </span>
+                          {typeof rec.metadata?.oco_fallback_reason === 'string' && (
+                            <span className="text-amber-300">{rec.metadata.oco_fallback_reason}</span>
+                          )}
                           {rec.child_stop_loss_id && (
                             <span className="font-mono text-rose-300">
                               Stop-Loss ID: <strong>{rec.child_stop_loss_id}</strong> (

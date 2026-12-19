@@ -405,19 +405,45 @@ class MacroDataIngestor:
         return self._fred
 
     def _fetch_treasury_10y(self) -> dict:
-        s = self._fred_client().get_series(
-            FRED_SERIES["treasury_10y"], observation_start=self.today - timedelta(days=90)
-        ).dropna()
-        if s.empty:
-            raise ValueError("DGS10 returned no data")
-        latest_date = s.index[-1]
-        prior = s[s.index <= latest_date - timedelta(days=30)]
-        change_bp = (float(s.iloc[-1]) - float(prior.iloc[-1])) * 100.0 if not prior.empty else None
-        return {
-            "yield_pct": round(float(s.iloc[-1]), 3),
+        if self.fred_api_key:
+            s = self._fred_client().get_series(
+                FRED_SERIES["treasury_10y"], observation_start=self.today - timedelta(days=90)
+            ).dropna()
+            if s.empty:
+                raise ValueError("DGS10 returned no data")
+            latest_date = s.index[-1]
+            prior = s[s.index <= latest_date - timedelta(days=30)]
+            change_bp = (float(s.iloc[-1]) - float(prior.iloc[-1])) * 100.0 if not prior.empty else None
+            return {
+                "yield_pct": round(float(s.iloc[-1]), 3),
+                "change_1m_bp": round(change_bp, 1) if change_bp is not None else None,
+                "as_of": latest_date.strftime("%Y-%m-%d"),
+                "source": "FRED (DGS10)",
+            }
+        # Free live fallback via Yahoo Finance (^TNX quotes 10x yield, e.g. 49.9 -> 4.99%)
+        import yfinance as yf
+
+        hist = yf.Ticker("^TNX").history(period="2mo", auto_adjust=False)
+        if hist is None or hist.empty:
+            raise ValueError("Yahoo Finance ^TNX returned no data")
+        closes = hist["Close"].dropna()
+        if closes.empty:
+            raise ValueError("Yahoo Finance ^TNX Close series empty")
+        latest_yield = float(closes.iloc[-1]) / 10.0
+        prev_idx = max(0, len(closes) - 22)
+        change_bp = (latest_yield - (float(closes.iloc[prev_idx]) / 10.0)) * 100.0 if len(closes) > 1 else None
+        cached_jgb = (self._cache.get("treasury_10y") or {}).get("value") or {}
+        out: dict[str, Any] = {
+            "yield_pct": round(latest_yield, 3),
             "change_1m_bp": round(change_bp, 1) if change_bp is not None else None,
-            "as_of": latest_date.strftime("%Y-%m-%d"),
+            "as_of": closes.index[-1].strftime("%Y-%m-%d"),
+            "source": "Yahoo Finance (^TNX)",
         }
+        if isinstance(cached_jgb, dict) and cached_jgb.get("japan_10y_jgb_pct") is not None:
+            out["japan_10y_jgb_pct"] = cached_jgb["japan_10y_jgb_pct"]
+        if isinstance(cached_jgb, dict) and cached_jgb.get("usdjpy") is not None:
+            out["usdjpy"] = cached_jgb["usdjpy"]
+        return out
 
     def _fetch_cpi(self) -> dict:
         s = self._fred_client().get_series(

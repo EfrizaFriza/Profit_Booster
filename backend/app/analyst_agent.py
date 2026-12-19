@@ -21,10 +21,12 @@ Upgraded from Profit Booster v1.0 for Tech League 2026:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -1013,19 +1015,12 @@ class TreasuryAgentOrchestrator:
         emitter: TraceEmitter,
         user_goal: str,
     ) -> None:
-        """Execute tool-calling loop using installed google-antigravity==0.1.21 Agent."""
+        """Execute tool-calling loop using pure top-level tools (deepcopy-safe, zero RLock references)."""
         from google.antigravity import Agent, AgentBehavior, CapabilitiesConfig, LocalAgentConfig
         from google.antigravity import types as ga_types
         from google.antigravity.hooks import policy
 
-        tools = [
-            workspace.assess_umkm_solvency,
-            workspace.get_macro_snapshot,
-            workspace.evaluate_macro_catalysts,
-            workspace.compute_target_allocation,
-            workspace.generate_rebalance_proposal,
-            workspace.stage_hitl_approval,
-        ]
+        tools = get_agent_tools()
         kwargs: dict[str, Any] = dict(
             system_instructions=AGENTIC_COPILOT_INSTRUCTIONS,
             tools=tools,
@@ -1043,6 +1038,11 @@ class TreasuryAgentOrchestrator:
         if api_key:
             kwargs["api_key"] = api_key
 
+        token = _RUN_CTX.set(workspace)
+        with _ACTIVE_RUN_LOCK:
+            _ACTIVE_RUN_REGISTRY[workspace.run_id] = workspace
+            _ACTIVE_RUN_REGISTRY["_latest"] = workspace
+
         async def _execute_turn() -> None:
             async with Agent(LocalAgentConfig(**kwargs)) as agent:
                 resp = await agent.chat(
@@ -1056,10 +1056,17 @@ class TreasuryAgentOrchestrator:
                             chunk.text.strip()[:500],
                         )
 
-        asyncio.run(asyncio.wait_for(_execute_turn(), timeout=LLM_TIMEOUT_SEC))
-        # Ensure stage_hitl_approval was reached even if the model summarized early
-        if workspace.staged_proposal is None:
-            workspace.stage_hitl_approval()
+        try:
+            asyncio.run(asyncio.wait_for(_execute_turn(), timeout=LLM_TIMEOUT_SEC))
+            # Ensure stage_hitl_approval was reached even if the model summarized early
+            if workspace.staged_proposal is None:
+                workspace.stage_hitl_approval()
+        finally:
+            _RUN_CTX.reset(token)
+            with _ACTIVE_RUN_LOCK:
+                _ACTIVE_RUN_REGISTRY.pop(workspace.run_id, None)
+                if _ACTIVE_RUN_REGISTRY.get("_latest") is workspace:
+                    _ACTIVE_RUN_REGISTRY.pop("_latest", None)
 
     def _run_deterministic_pipeline(
         self,
@@ -1116,3 +1123,70 @@ class TreasuryAgentOrchestrator:
 
         if workspace.staged_proposal is None:
             workspace.stage_hitl_approval()
+
+
+# --------------------------------------------------------------------------- #
+# Pure Top-Level Agent Tool Callables (Zero Closures / Zero RLock References)
+# --------------------------------------------------------------------------- #
+_RUN_CTX: contextvars.ContextVar[Optional[TreasuryToolWorkspace]] = contextvars.ContextVar(
+    "treasury_run_ctx", default=None
+)
+_ACTIVE_RUN_REGISTRY: dict[str, TreasuryToolWorkspace] = {}
+_ACTIVE_RUN_LOCK = threading.Lock()
+
+
+def _get_active_workspace() -> TreasuryToolWorkspace:
+    ws = _RUN_CTX.get()
+    if ws is not None:
+        return ws
+    with _ACTIVE_RUN_LOCK:
+        ws = _ACTIVE_RUN_REGISTRY.get("_latest")
+        if ws is not None:
+            return ws
+    raise RuntimeError("No active TreasuryToolWorkspace bound to current agent execution context.")
+
+
+def tool_assess_umkm_solvency(profile_id: str = "active") -> dict[str, Any]:
+    """Assess UMKM 3-Bucket solvency waterfall and operational IDR runway firewall."""
+    return _get_active_workspace().assess_umkm_solvency(profile_id)
+
+
+def tool_get_macro_snapshot() -> dict[str, Any]:
+    """Fetch or load cached US & Indonesian macro indicators (UST 10Y, JGB, CPI, BI JISDOR, FedWatch)."""
+    return _get_active_workspace().get_macro_snapshot()
+
+
+def tool_evaluate_macro_catalysts() -> list[dict[str, Any]]:
+    """Extract cited macro & FX vulnerability catalysts with source provenance URLs."""
+    return _get_active_workspace().evaluate_macro_catalysts()
+
+
+def tool_compute_target_allocation(
+    regime: str,
+    conviction_score: float,
+    rationale: str = "",
+) -> dict[str, Any]:
+    """Compute deterministic target allocation weights across global sovereign & FX sleeves."""
+    return _get_active_workspace().compute_target_allocation(regime, conviction_score, rationale)
+
+
+def tool_generate_rebalance_proposal(broker_mode: str = "") -> dict[str, Any]:
+    """Generate deterministic SELL -> BUY -> HOLD rebalance orders with ATR brackets & friction math."""
+    return _get_active_workspace().generate_rebalance_proposal(broker_mode)
+
+
+def tool_stage_hitl_approval() -> dict[str, Any]:
+    """Persist the ExecutionProposal in PENDING_APPROVAL state for Human-in-the-Loop review."""
+    return _get_active_workspace().stage_hitl_approval()
+
+
+def get_agent_tools() -> list[Callable[..., Any]]:
+    """Return deepcopy-safe top-level tool functions for LocalAgentConfig(tools=[...])."""
+    return [
+        tool_assess_umkm_solvency,
+        tool_get_macro_snapshot,
+        tool_evaluate_macro_catalysts,
+        tool_compute_target_allocation,
+        tool_generate_rebalance_proposal,
+        tool_stage_hitl_approval,
+    ]

@@ -71,7 +71,7 @@ from app.models import (
 
 EPS = 1e-6
 
-HOLD_BADGE_TEXT = "HOLD • Within No-Trade Band (0 Trades Needed)"
+HOLD_BADGE_TEXT = "HOLD • No-Trade Band / Anti-Churn Gate (0 Trades)"
 
 REGIME_EXPECTED_EDGE_PCT: dict[MacroRegime, float] = {
     MacroRegime.INFLATIONARY_SHOCK: 0.052,
@@ -459,7 +459,10 @@ def generate_rebalance_outcome(
         for fric_pct, _, ticker, pos in ranked_positions:
             b = ticker_to_bucket.get(ticker)
             bucket_label = b.value if b else "Legacy Treasury Holding"
-            alt_label = TRANSLATION_TABLE[b]["id_ticket_alt"] if b else "-"
+            if ticker.upper() == "RDPU":
+                alt_label = "Legacy Indonesian Money Market Fund (RDPU • Sell-Only Liquidation)"
+            else:
+                alt_label = TRANSLATION_TABLE[b]["id_ticket_alt"] if b else "-"
             ac = pos.asset_class or AssetClass(registry.get(ticker, {}).get("asset_class", "US_EQUITY"))
             mid_px = prices[ticker]
 

@@ -142,3 +142,45 @@ gcloud run deploy umkm-treasury-api \
 2. Add environment variable in Cloudflare Pages:
    - `VITE_API_BASE_URL` = `https://umkm-treasury-api-xxxxx-et.a.run.app` (your Cloud Run service URL, no trailing slash).
 3. `frontend/public/_redirects` (`/* /index.html 200`) is already included for SPA routing.
+
+
+---
+
+# Binance Spot Testnet + Hybrid Execution (v2.1)
+
+Alpaca does not onboard Indonesian residents, so `AlpacaPaperAdapter` stays dormant (global/B2B roadmap).
+Primary live demo adapter: **`EXECUTION_MODE=HYBRID_BINANCE_TESTNET`**. Default remains `MOCK` + `OFFLINE_MODE=true`.
+
+## 1. Get testnet keys (free, sandbox funds only)
+1. Log in at https://testnet.binance.vision → **Generate HMAC-SHA-256 Key**.
+2. Put them in `.env` (never commit):
+   ```
+   BINANCE_TESTNET_API_KEY=...
+   BINANCE_TESTNET_API_SECRET=...
+   BINANCE_TESTNET_BASE_URL=https://testnet.binance.vision
+   BINANCE_SYMBOL_MAP={"BTC": "BTCUSDT", "ETH": "ETHUSDT"}
+   ```
+
+## 2. Verify keys (5 seconds)
+```powershell
+.\.venv\Scripts\python.exe backend\scripts\test_binance_live.py
+```
+Expect: server time, balances, `BTCUSDT` quote, a ~\$15 MARKET BUY and an OCO (`NATIVE_OCO / ARMED`, or a clear `FALLBACK_SYNTHETIC` reason).
+
+## 3. Enable hybrid mode
+```
+OFFLINE_MODE=false
+EXECUTION_MODE=HYBRID_BINANCE_TESTNET
+```
+Restart the backend; check `GET /api/health` (`broker_label`, `binance_testnet_configured`) and `GET /api/broker/status` (routing + connectivity). With missing keys or `OFFLINE_MODE=true` it degrades cleanly: crypto legs run on the mock simulator (venue `MOCK_SIMULATOR_FALLBACK`, label `(DEGRADED: MOCK CRYPTO)`).
+
+## 4. UI checks
+- Top bar: `BROKER: HYBRID: BINANCE TESTNET + LIVE ETF PAPER`.
+- After **Approve**: BTC/ETH receipts show a cyan `BINANCE SPOT TESTNET • LIVE API` pill with Order ID, Client ID, OCO List ID; ETFs show an indigo `LIVE-QUOTED ETF PAPER` pill.
+- "Simulate Price Drift" still aborts commits at >1.0%.
+
+## Known limits
+- Testnet liquidity is thin; the 15 bps pullback LIMIT entry usually rests `NEW` → bracket shows `PENDING_ENTRY_FILL` (synthetic guardrail).
+- Testnet balances are independent of the mock portfolio; an `EMERGENCY_RECALL` SELL of BTC needs testnet BTC or Binance rejects it.
+- Local portfolio accounting still applies instruction fills after approval (resting orders are not reconciled yet).
+- Adapter refuses any base URL other than `https://testnet.binance.vision`; no withdraw endpoints exist.

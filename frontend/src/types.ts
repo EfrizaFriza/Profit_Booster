@@ -2,11 +2,14 @@ export interface HealthResponse {
   status: string;
   app_env: string;
   execution_mode: string;
+  broker_label?: string;
+  binance_testnet_configured?: boolean;
   storage_mode: string;
   agent_mode: string;
   offline_mode: boolean;
   broker_fee_profile: string;
   active_agent_engine: 'ANTIGRAVITY_LLM' | 'RULE_FALLBACK' | 'MOCK_AGENT';
+  configured_agent_engine?: 'ANTIGRAVITY_LLM' | 'RULE_FALLBACK' | 'MOCK_AGENT';
   llm_status_note: string;
   simulated_drift: {
     enabled: boolean;
@@ -286,13 +289,18 @@ export interface BrokerOrderReceipt {
   side: 'BUY' | 'SELL';
   order_type: 'MARKET' | 'LIMIT';
   order_class: 'SIMPLE' | 'BRACKET';
-  bracket_mode: 'NATIVE_BRACKET' | 'SYNTHETIC_GUARDRAIL' | 'NONE';
+  bracket_mode: 'NATIVE_BRACKET' | 'NATIVE_OCO' | 'SYNTHETIC_GUARDRAIL' | 'NONE';
   limit_price: number | null;
   stop_loss_price: number | null;
   take_profit_price: number | null;
   child_stop_loss_id: string | null;
   child_take_profit_id: string | null;
-  bracket_status: 'ARMED' | 'NONE';
+  bracket_status: 'ARMED' | 'PENDING_ENTRY_FILL' | 'FALLBACK_SYNTHETIC' | 'NONE';
+  execution_venue?: string;
+  external_order_id?: string | null;
+  external_order_list_id?: string | null;
+  client_order_id?: string | null;
+  metadata?: Record<string, unknown>;
   requested_units: number;
   filled_units: number;
   mid_price_usd: number;
@@ -304,7 +312,7 @@ export interface BrokerOrderReceipt {
   tax_pph_usd: number;
   exchange_fee_usd: number;
   spread_cost_usd: number;
-  status: 'FILLED' | 'TICKET_READY' | 'REJECTED';
+  status: 'FILLED' | 'OPEN' | 'TICKET_READY' | 'REJECTED';
   executed_at: string;
   manual_ticket?: Record<string, unknown> | null;
 }
@@ -314,6 +322,7 @@ export type ProposalStatus =
   | 'EXECUTED'
   | 'REJECTED'
   | 'MODIFIED'
+  | 'SUPERSEDED'
   | 'EXPIRED'
   | 'ABORTED_DRIFT'
   | 'ABORTED_SOLVENCY';

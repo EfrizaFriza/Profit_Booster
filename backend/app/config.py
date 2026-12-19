@@ -52,6 +52,8 @@ class ExecutionMode(str, Enum):
     ALPACA_PAPER = "ALPACA_PAPER"
     INDODAX_LIVE = "INDODAX_LIVE"
     MANUAL_TICKET = "MANUAL_TICKET"
+    BINANCE_TESTNET = "BINANCE_TESTNET"
+    HYBRID_BINANCE_TESTNET = "HYBRID_BINANCE_TESTNET"
 
 
 class StorageMode(str, Enum):
@@ -109,6 +111,8 @@ def get_runtime_settings() -> RuntimeSettings:
         ExecutionMode.ALPACA_PAPER: BrokerProfile.ALPACA_PAPER,
         ExecutionMode.INDODAX_LIVE: BrokerProfile.INDODAX,
         ExecutionMode.MANUAL_TICKET: BrokerProfile.MANUAL_TICKET,
+        ExecutionMode.BINANCE_TESTNET: BrokerProfile.MOCK,
+        ExecutionMode.HYBRID_BINANCE_TESTNET: BrokerProfile.MOCK,
     }[exec_mode]
     fee_profile = _parse_enum_env("BROKER_FEE_PROFILE", BrokerProfile, default_fee_profile)
     return RuntimeSettings(
@@ -118,6 +122,33 @@ def get_runtime_settings() -> RuntimeSettings:
         agent_mode=_parse_enum_env("AGENT_MODE", AgentMode, AgentMode.AUTO),
         offline_mode=_parse_bool_env("OFFLINE_MODE", default=True),
         broker_fee_profile=fee_profile,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Binance Spot Testnet settings (sandbox only; real api.binance.com is refused)
+# --------------------------------------------------------------------------- #
+BINANCE_TESTNET_URL_PREFIX = "https://testnet.binance.vision"
+DEFAULT_BINANCE_SYMBOL_MAP: dict[str, str] = {"BTC": "BTCUSDT", "ETH": "ETHUSDT"}
+
+
+def get_binance_symbol_map() -> dict[str, str]:
+    import json
+
+    raw = os.getenv("BINANCE_SYMBOL_MAP", "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and parsed:
+                return {str(k).upper(): str(v).upper() for k, v in parsed.items()}
+        except ValueError:
+            pass
+    return dict(DEFAULT_BINANCE_SYMBOL_MAP)
+
+
+def binance_testnet_configured() -> bool:
+    return bool(
+        os.getenv("BINANCE_TESTNET_API_KEY", "").strip() and os.getenv("BINANCE_TESTNET_API_SECRET", "").strip()
     )
 
 

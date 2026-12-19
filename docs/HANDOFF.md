@@ -53,3 +53,22 @@
 - **Final Verification Results:**
   - `.\.venv\Scripts\python.exe -m pytest -v` -> **24/24 tests passed** (`0` failures).
   - `Set-Location frontend; npm run build` -> **`tsc -b && vite build` succeeded cleanly** (`0` TypeScript or Vite errors).
+
+---
+
+## v2.1 — Binance Spot Testnet + Hybrid Execution (COMPLETED)
+- Added `BinanceTestnetAdapter` (httpx + HMAC-SHA256, clock-offset sync with -1021 retry, exchangeInfo tick/step/minNotional quantization, sanitized <=36-char client IDs, native `/api/v3/orderList/oco` with graceful `SYNTHETIC_GUARDRAIL` fallback), `LiveQuotedPaperAdapter` and `HybridBrokerAdapter` in `backend/app/adapters/brokers.py`; new modes `HYBRID_BINANCE_TESTNET` / `BINANCE_TESTNET`; hard guard refusing non-testnet URLs.
+- `BrokerOrderReceipt` gained `execution_venue`, `external_order_id`, `external_order_list_id`, `client_order_id`, `metadata`; `/api/health` exposes `broker_label` + `binance_testnet_configured`; new `GET /api/broker/status`; UI shows venue pills and OCO IDs.
+- `backend/tests/conftest.py` now forces `OFFLINE_MODE=true` / `EXECUTION_MODE=MOCK` so a developer `.env` cannot break tests. Manual smoke: `backend/scripts/test_binance_live.py`. See `docs/INTEGRATION_CHECKLIST.md`.
+
+
+---
+
+## v2.2 — Live End-to-End Bug Fixes (COMPLETED)
+- **Eliminated `TypeError: cannot pickle '_thread.RLock'` in `google-antigravity`:** Extracted all 6 agent tools in `backend/app/analyst_agent.py` to pure top-level module functions (`tool_assess_umkm_solvency`, `tool_get_macro_snapshot`, `tool_evaluate_macro_catalysts`, `tool_compute_target_allocation`, `tool_generate_rebalance_proposal`, `tool_stage_hitl_approval`) backed by `contextvars.ContextVar` + thread-safe `_ACTIVE_RUN_REGISTRY`, verified with `copy.deepcopy(fn)`. Installed SDK version in `.venv`: `google-antigravity==0.1.21`.
+- **Superseded Duplicate Pending Proposals:** Added `ProposalStatus.SUPERSEDED`; `JsonStorageAdapter.save_proposal()` and `POST /api/scenarios/{id}/load` now atomically supersede any prior `PENDING_APPROVAL` proposals.
+- **Whole-Integer Rupiah Cash & HTML5 Step Fix:** Post-execution `liquid_cash_idr` is rounded to whole integer Rupiah in `backend/app/api.py`, and all IDR `<input type="number">` fields in `LeftSolvencyColumn.tsx` now use `step="1"`.
+- **Legacy `SELL RDPU` Label Fix:** `rebalancer.py` now labels `RDPU` sells as **`Legacy Indonesian Money Market Fund (RDPU • Sell-Only Liquidation)`** instead of `SGOV`.
+- **Free Live `^TNX` Fallback & Macro Tile Clarity:** `data_ingestion.py` fetches live US 10Y yield via Yahoo Finance `^TNX` (divided by `10.0`) when `OFFLINE_MODE=false` and `FRED_API_KEY` is unset; `LeftSolvencyColumn.tsx` distinguishes `BI JISDOR (Cached)` and displays both `UST 10Y / JGB 10Y` values.
+- **UI Text & Engine Transparency Fixes:** Updated `HOLD_BADGE_TEXT` to `"HOLD • No-Trade Band / Anti-Churn Gate (0 Trades)"`, changed Emergency Recall footer label to `"Solvency Deficit Restored:"`, and exposed `configured_agent_engine` in `/api/health`.
+- **Verification:** `.\.venv\Scripts\python.exe -m pytest -v` -> **37 passed in 14.79s** (including 6 new regression tests in `backend/tests/test_v2_bugfixes.py`).
