@@ -72,3 +72,45 @@
 - **Free Live `^TNX` Fallback & Macro Tile Clarity:** `data_ingestion.py` fetches live US 10Y yield via Yahoo Finance `^TNX` (divided by `10.0`) when `OFFLINE_MODE=false` and `FRED_API_KEY` is unset; `LeftSolvencyColumn.tsx` distinguishes `BI JISDOR (Cached)` and displays both `UST 10Y / JGB 10Y` values.
 - **UI Text & Engine Transparency Fixes:** Updated `HOLD_BADGE_TEXT` to `"HOLD • No-Trade Band / Anti-Churn Gate (0 Trades)"`, changed Emergency Recall footer label to `"Solvency Deficit Restored:"`, and exposed `configured_agent_engine` in `/api/health`.
 - **Verification:** `.\.venv\Scripts\python.exe -m pytest -v` -> **37 passed in 14.79s** (including 6 new regression tests in `backend/tests/test_v2_bugfixes.py`).
+
+
+---
+
+## v2.3 — LLM Latency Optimization & Remaining UI Polish (COMPLETED)
+- **Fast Default Model & Sane Timeout (`config.py`, `.env.example`):** Added `DEFAULT_AGENT_MODEL = "gemini-2.5-flash"` (`get_agent_model()`) and `AGENT_LLM_TIMEOUT_SEC = 60` (`get_llm_timeout_sec()`), replacing the bare 180s default timeout.
+- **Parallel Tool-Calling Instructions & Compact Tool Payloads (`analyst_agent.py`):** Updated `AGENTIC_COPILOT_INSTRUCTIONS` to batch independent tool calls in 3 parallel turns (Turn 1: solvency + macro; Turn 2: catalysts + allocation; Turn 3: rebalance + HITL stage). Compacted `tool_get_macro_snapshot()` and `tool_generate_rebalance_proposal()` responses (`< 2500` chars) while preserving full payloads in the Glass Box trace.
+- **Timing Instrumentation & Clean Timeout Message:** Logs `llm_elapsed_ms` in trace metadata and emits `"Live SDK fallback (TimeoutError: LLM exceeded 60s budget after <last_tool>; resumed remaining tools deterministically)"`.
+- **UI Glitches Fixed:**
+  - `TopScenarioBar.tsx`: Shows amber **`ENGINE: RULE_FALLBACK (SDK FALLBACK)`** when configured for `ANTIGRAVITY_LLM` and active engine falls back to `RULE_FALLBACK`.
+  - `CenterHitlColumn.tsx`: Updated drift simulator subtitle to reference the active broker adapter instead of hardcoded `"Mock Broker"`.
+- **Verification:** `.\.venv\Scripts\python.exe -m pytest -v` -> **38 passed in 13.68s**; `npm run build` -> clean TypeScript + Vite production build.
+
+
+---
+
+## v2.4 — Direct Google AI Studio (`google-genai` Interactions API) + `gemini-3.5-flash-lite` (COMPLETED)
+- Replaced the `google-antigravity` Go `localharness` subprocess in `backend/app/analyst_agent.py` with direct **`google-genai` Interactions API** (`client.interactions.create`) using default model **`gemini-3.5-flash-lite`** (`config.py`, `.env.example`, `backend/requirements.txt` updated to `google-genai>=2.3.0`).
+- Added explicit JSON-schema `GEMINI_INTERACTIONS_TOOL_DECLARATIONS` passed on every turn, `generation_config={"thinking_level": "medium", "max_output_tokens": 1024}` (zero unsupported penalty parameters), multi-turn `previous_interaction_id` chaining (max 8 turns), parallel `function_call` execution, and direct `thought` step capture into the Agent Glass Box trace.
+- Renamed active LLM engine identifier to **`GEMINI_INTERACTIONS`** (UI displays **`ENGINE: GEMINI 3.5 FLASH-LITE`** when live, or amber **`ENGINE: RULE_FALLBACK (FALLBACK)`** on fallback).
+- Added `backend/tests/test_gemini_interactions.py`.
+- **Verification:** `.\.venv\Scripts\python.exe -m pytest -v` -> **40 passed in 14.62s**.
+
+
+---
+
+## v2.5 — Fix Interactions API `function_call` Arg Extraction & Defensive Tool Aliases (COMPLETED)
+- **Root Cause:** `google-genai` Interactions API `function_call` steps expose `.arguments` (not `.args`), so `getattr(fc, "args", None)` dropped tool arguments and raised `TypeError: tool_compute_target_allocation() missing 2 required positional arguments`.
+- **Fix (`backend/app/analyst_agent.py`):**
+  - Added `_extract_call_args(step)` checking `.arguments`, `.args`, and `.model_dump()`, parsing JSON strings cleanly.
+  - Made all 6 `tool_*` functions accept `**kwargs` safely; `tool_compute_target_allocation` maps common aliases (`macro_regime`, `conviction`, `confidence`) and falls back to `RuleBasedAnalyst` if omitted.
+  - Wrapped tool dispatch in `try/except TypeError` to return a structured `{"error": ...}` function result for model retry rather than aborting the live run.
+- **Verification:** `.\.venv\Scripts\python.exe -m pytest -v` -> **41 passed in 14.34s** (added `test_extract_call_args_and_defensive_tool_aliases`).
+
+
+---
+
+## v2.6 — Eliminate Post-Stage LLM Call, Guard Fallback & Per-Request Timeouts (COMPLETED)
+- **Immediate Loop Break After `stage_hitl_approval` (`backend/app/analyst_agent.py`):** Added optional `rationale: str` parameter to `stage_hitl_approval` schema and `tool_stage_hitl_approval()` (sanitized through `_clean_rationale()`). The Interactions API loop now returns immediately after `stage_hitl_approval` executes — zero extra post-stage LLM calls.
+- **Guarded Fallback Handler:** Inside `except Exception`, if `workspace.staged_proposal` is already populated, it returns the staged proposal cleanly without emitting `Switching to Deterministic Rule-Based Orchestrator` or a contradictory `Macro Regime Classified` trace.
+- **Explicit Per-Request HTTP Timeout:** Configured `genai.Client(http_options={"timeout": min(30_000, timeout_sec * 1000)})` and passed remaining `timeout=min(30.0, max(5.0, deadline - time.monotonic()))` to each `client.interactions.create(...)` call.
+- **Verification:** `.\.venv\Scripts\python.exe -m pytest -v` -> **43 passed in 14.53s** (added `test_loop_breaks_immediately_after_stage_hitl_approval` and `test_preset_3_resets_macro_cache_without_preset_1_bleed`).

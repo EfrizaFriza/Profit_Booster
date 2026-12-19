@@ -45,6 +45,16 @@ export const TopScenarioBar: React.FC<Props> = ({
     return 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40';
   };
 
+  const configuredEngine = health?.configured_agent_engine ?? health?.active_agent_engine ?? 'RULE_FALLBACK';
+  const activeRunEngine = health?.active_agent_engine ?? 'RULE_FALLBACK';
+  const isSdkFallback =
+    (configuredEngine === 'GEMINI_INTERACTIONS' || configuredEngine === 'ANTIGRAVITY_LLM') &&
+    activeRunEngine === 'RULE_FALLBACK';
+  const engineLabel = isSdkFallback
+    ? 'RULE_FALLBACK (FALLBACK)'
+    : activeRunEngine === 'GEMINI_INTERACTIONS'
+      ? 'GEMINI 3.5 FLASH-LITE'
+      : activeRunEngine;
   return (
     <header className="border-b border-slate-800 bg-slate-900/95 backdrop-blur sticky top-0 z-30">
       <div className="max-w-[1680px] mx-auto px-4 py-3 space-y-3">
@@ -96,11 +106,15 @@ export const TopScenarioBar: React.FC<Props> = ({
             </span>
 
             <span
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-violet-300"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${
+                isSdkFallback
+                  ? 'bg-amber-950/60 border-amber-700/60 text-amber-300'
+                  : 'bg-slate-800 border-slate-700 text-violet-300'
+              }`}
               title={health?.llm_status_note ?? 'Active Agent Orchestration Engine'}
             >
               <Cpu className="h-3.5 w-3.5" />
-              ENGINE: {health?.active_agent_engine ?? 'RULE_FALLBACK'}
+              ENGINE: {engineLabel}
             </span>
 
             {health?.simulated_drift?.enabled && (

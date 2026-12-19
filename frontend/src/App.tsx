@@ -112,6 +112,18 @@ export const App: React.FC = () => {
     setHealth(h);
     setScenarios(sc.scenarios);
     setProfile(profRes.profile);
+    const bName = (profRes.profile?.business_name || '').toLowerCase();
+    const inferredId = bName.includes('rempah')
+      ? 'preset_3_calm_hold'
+      : bName.includes('tekstil')
+        ? 'preset_2_equipment_recall'
+        : bName.includes('kopi nusantara')
+          ? 'preset_1_roastery_hedge'
+          : null;
+    if (inferredId) {
+      setActiveScenarioId(inferredId);
+      setGoal(DEFAULT_GOAL_BY_SCENARIO[inferredId] || DEFAULT_GOAL_BY_SCENARIO.preset_1_roastery_hedge);
+    }
     setSolvency(portRes.solvency);
     setValuation(portRes.valuation);
     setMacro(macroRes.snapshot);
@@ -289,6 +301,18 @@ export const App: React.FC = () => {
       api.getRunEvents(targetRunId),
     ]);
     setProfile(profRes.profile);
+    const bName = (profRes.profile?.business_name || '').toLowerCase();
+    const inferredId = bName.includes('rempah')
+      ? 'preset_3_calm_hold'
+      : bName.includes('tekstil')
+        ? 'preset_2_equipment_recall'
+        : bName.includes('kopi nusantara')
+          ? 'preset_1_roastery_hedge'
+          : null;
+    if (inferredId) {
+      setActiveScenarioId(inferredId);
+      setGoal(DEFAULT_GOAL_BY_SCENARIO[inferredId] || DEFAULT_GOAL_BY_SCENARIO.preset_1_roastery_hedge);
+    }
     setSolvency(portRes.solvency);
     setValuation(portRes.valuation);
     setAuditLog(audRes.entries);

@@ -8,8 +8,8 @@ export interface HealthResponse {
   agent_mode: string;
   offline_mode: boolean;
   broker_fee_profile: string;
-  active_agent_engine: 'ANTIGRAVITY_LLM' | 'RULE_FALLBACK' | 'MOCK_AGENT';
-  configured_agent_engine?: 'ANTIGRAVITY_LLM' | 'RULE_FALLBACK' | 'MOCK_AGENT';
+  active_agent_engine: 'GEMINI_INTERACTIONS' | 'ANTIGRAVITY_LLM' | 'RULE_FALLBACK' | 'MOCK_AGENT';
+  configured_agent_engine?: 'GEMINI_INTERACTIONS' | 'ANTIGRAVITY_LLM' | 'RULE_FALLBACK' | 'MOCK_AGENT';
   llm_status_note: string;
   simulated_drift: {
     enabled: boolean;
@@ -337,7 +337,7 @@ export interface ExecutionProposal {
   status: ProposalStatus;
   broker_mode: string;
   broker_fee_profile: string;
-  agent_engine: 'ANTIGRAVITY_LLM' | 'RULE_FALLBACK' | 'MOCK_AGENT';
+  agent_engine: 'GEMINI_INTERACTIONS' | 'ANTIGRAVITY_LLM' | 'RULE_FALLBACK' | 'MOCK_AGENT';
   user_goal: string;
   created_at: string;
   expires_at: string;

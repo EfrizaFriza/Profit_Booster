@@ -587,7 +587,7 @@ class ExecutionProposal(BaseModel):
     status: ProposalStatus = ProposalStatus.PENDING_APPROVAL
     broker_mode: str
     broker_fee_profile: str
-    agent_engine: Literal["ANTIGRAVITY_LLM", "RULE_FALLBACK", "MOCK_AGENT"]
+    agent_engine: Literal["GEMINI_INTERACTIONS", "ANTIGRAVITY_LLM", "RULE_FALLBACK", "MOCK_AGENT"]
     user_goal: str = "Protect UMKM working capital and hedge idle excess surplus against IDR inflation/FX risk."
 
     created_at: str

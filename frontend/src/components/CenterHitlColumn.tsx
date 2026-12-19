@@ -145,7 +145,7 @@ export const CenterHitlColumn: React.FC<Props> = ({
               Pre-Commit Guardrail Test: Simulate Price Drift (&gt;1.0%)
             </div>
             <div className="text-[11px] text-slate-400">
-              Injects +{(driftPct * 100).toFixed(1)}% quote slippage in Mock Broker so clicking{' '}
+              Injects +{(driftPct * 100).toFixed(1)}% simulated quote slippage in the active broker adapter so clicking{' '}
               <strong>Approve</strong> triggers a live <code>ABORTED_DRIFT</code> circuit breaker.
             </div>
           </div>

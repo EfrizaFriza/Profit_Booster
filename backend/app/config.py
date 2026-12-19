@@ -707,5 +707,18 @@ BI_RDG_DECISION_DATES: list[date] = [
 
 CME_MONTH_CODES = "FGHJKMNQUVXZ"
 
-LLM_TIMEOUT_SEC = 180
+DEFAULT_AGENT_MODEL = "gemini-3.5-flash-lite"
+AGENT_LLM_TIMEOUT_SEC = int(os.getenv("AGENT_LLM_TIMEOUT_SEC", "60") or "60")
+LLM_TIMEOUT_SEC = AGENT_LLM_TIMEOUT_SEC
 LLM_MAX_RETRIES = 2
+
+
+def get_agent_model() -> str:
+    return (os.getenv("PROFIT_BOOSTER_MODEL") or "").strip() or DEFAULT_AGENT_MODEL
+
+
+def get_llm_timeout_sec() -> int:
+    try:
+        return max(5, int((os.getenv("AGENT_LLM_TIMEOUT_SEC") or "60").strip()))
+    except ValueError:
+        return 60

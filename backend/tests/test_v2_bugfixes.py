@@ -98,3 +98,52 @@ def test_hybrid_broker_propagates_simulated_drift(tmp_path: Path):
 
 def test_hold_badge_text_updated():
     assert HOLD_BADGE_TEXT == "HOLD • No-Trade Band / Anti-Churn Gate (0 Trades)"
+
+
+def test_default_model_timeout_and_compact_tool_payloads(monkeypatch, tmp_path: Path):
+    import json
+    from app.config import get_agent_model, get_llm_timeout_sec
+    from app.analyst_agent import (
+        _ACTIVE_RUN_LOCK,
+        _ACTIVE_RUN_REGISTRY,
+        _RUN_CTX,
+        TraceEmitter,
+        TreasuryToolWorkspace,
+        tool_generate_rebalance_proposal,
+        tool_get_macro_snapshot,
+    )
+
+    monkeypatch.delenv("PROFIT_BOOSTER_MODEL", raising=False)
+    monkeypatch.delenv("AGENT_LLM_TIMEOUT_SEC", raising=False)
+    assert get_agent_model() == "gemini-3.5-flash-lite"
+    assert get_llm_timeout_sec() == 60
+
+    _, ctx = _make_client(tmp_path)
+    emitter = TraceEmitter(run_id="run_compact_test", storage=ctx.storage)
+    ws = TreasuryToolWorkspace(
+        run_id="run_compact_test",
+        user_goal="Compact payload test",
+        storage=ctx.storage,
+        emitter=emitter,
+        agent_engine_label="RULE_FALLBACK",
+        offline=True,
+        broker_mode="MOCK",
+        broker_fee_profile="MOCK",
+        price_cache_path=ctx.price_cache_path,
+        macro_cache_path=ctx.macro_cache_path,
+    )
+    tok = _RUN_CTX.set(ws)
+    with _ACTIVE_RUN_LOCK:
+        _ACTIVE_RUN_REGISTRY[ws.run_id] = ws
+        _ACTIVE_RUN_REGISTRY["_latest"] = ws
+    try:
+        macro_compact = tool_get_macro_snapshot()
+        rebal_compact = tool_generate_rebalance_proposal("MOCK")
+        assert len(json.dumps(macro_compact)) < 2500
+        assert len(json.dumps(rebal_compact)) < 2500
+        assert "instruction_summary" in rebal_compact
+    finally:
+        _RUN_CTX.reset(tok)
+        with _ACTIVE_RUN_LOCK:
+            _ACTIVE_RUN_REGISTRY.pop(ws.run_id, None)
+            _ACTIVE_RUN_REGISTRY.pop("_latest", None)

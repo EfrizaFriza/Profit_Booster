@@ -46,6 +46,8 @@ from app.config import (
     TRANSLATION_TABLE,
     AgentMode,
     Bucket,
+    get_agent_model,
+    get_llm_timeout_sec,
     get_runtime_settings,
 )
 from app.data_ingestion import MacroDataIngestor, evaluate_macro_catalysts_from_snapshot
@@ -86,18 +88,14 @@ Do not use abbreviations with periods (write "US" not "U.S."). Output raw JSON o
 
 AGENTIC_COPILOT_INSTRUCTIONS = """\
 You are the Solvency-First Autonomous Treasury Copilot for Indonesian UMKMs.
-You NEVER perform monetary, fee, tax, or allocation math yourself. Instead, you MUST execute
-the user's treasury goal by calling these 6 deterministic Python tools in strict sequence:
-  1. assess_umkm_solvency(profile_id)
-  2. get_macro_snapshot()
-  3. evaluate_macro_catalysts()
-  4. compute_target_allocation(regime, conviction_score, rationale)
-     - Choose regime from: "Risk-On", "Risk-Off", "Inflationary-Shock", "Neutral"
-     - Provide conviction_score in [0.0, 1.0] and a concise 2-sentence rationale (write "US" not "U.S.").
-  5. generate_rebalance_proposal(broker_mode)
-  6. stage_hitl_approval()
-Always finish by calling stage_hitl_approval() so the human operator can review the Before/After
-3-Bucket impact and approve or reject the proposal. Never claim trades are already executed.
+You NEVER perform monetary, fee, tax, or allocation math yourself. Execute these 6 deterministic
+Python tools with minimal latency by batching independent calls in parallel:
+  - Turn 1 (parallel): call assess_umkm_solvency("active") AND get_macro_snapshot() together.
+  - Turn 2 (parallel): call evaluate_macro_catalysts() AND compute_target_allocation(regime, conviction_score, rationale)
+      (regime in: "Risk-On", "Risk-Off", "Inflationary-Shock", "Neutral"; conviction_score in [0.0, 1.0]; concise 2-sentence rationale, write "US" not "U.S.").
+  - Turn 3 (parallel): call generate_rebalance_proposal("") AND stage_hitl_approval().
+Never repeat or re-call an already completed tool. Never claim trades are already executed.
+Your final response after calling stage_hitl_approval MUST be plain text ONLY (no Markdown headers ###, no bold **, no bullets, no horizontal rules), strictly 2 concise sentences summarizing the macro catalyst and solvency-protected treasury action.
 """
 
 LLM_RESPONSE_SCHEMA: dict[str, Any] = {
@@ -155,8 +153,219 @@ class LLMUnavailable(RuntimeError):
     pass
 
 
-class AntigravityAnalyst:
-    """Single-turn structured classifier backed by google-antigravity==0.1.21."""
+class GeminiInteractionsAnalyst:
+    """Direct Google AI Studio (`google-genai` Interactions API) probe & helper."""
+
+    def __init__(self, api_key: Optional[str] = None, offline: Optional[bool] = None):
+        self.api_key = (api_key or os.getenv("GEMINI_API_KEY") or "").strip() or None
+        self.offline = get_runtime_settings().offline_mode if offline is None else bool(offline)
+
+    def is_configured(self) -> tuple[bool, str]:
+        if self.offline:
+            return False, "OFFLINE_MODE=true (zero outbound network policy)"
+        try:
+            import google.genai  # noqa: F401
+        except ImportError:
+            return False, "google-genai SDK not installed"
+        if not self.api_key:
+            return False, "GEMINI_API_KEY not set"
+        return True, "ok"
+
+
+AntigravityAnalyst = GeminiInteractionsAnalyst  # Backwards-compatible alias for api.py imports
+
+
+GEMINI_INTERACTIONS_TOOL_DECLARATIONS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "name": "assess_umkm_solvency",
+        "description": "Assess UMKM 3-Bucket solvency waterfall and operational IDR runway firewall.",
+        "parameters": {
+            "type": "object",
+            "properties": {"profile_id": {"type": "string", "description": "Use 'active'."}},
+        },
+    },
+    {
+        "type": "function",
+        "name": "get_macro_snapshot",
+        "description": "Fetch or load cached US & Indonesian macro indicators (compact summary).",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "type": "function",
+        "name": "evaluate_macro_catalysts",
+        "description": "Extract cited macro & FX vulnerability catalysts with provenance.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "type": "function",
+        "name": "compute_target_allocation",
+        "description": "Compute deterministic target allocation weights across global sovereign & FX sleeves.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "regime": {"type": "string", "enum": ["Risk-On", "Risk-Off", "Inflationary-Shock", "Neutral"]},
+                "conviction_score": {"type": "number"},
+                "rationale": {"type": "string"},
+            },
+            "required": ["regime", "conviction_score"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "generate_rebalance_proposal",
+        "description": "Generate deterministic SELL -> BUY -> HOLD rebalance orders with ATR brackets & friction math.",
+        "parameters": {
+            "type": "object",
+            "properties": {"broker_mode": {"type": "string"}},
+        },
+    },
+    {
+        "type": "function",
+        "name": "stage_hitl_approval",
+        "description": "Persist the ExecutionProposal in PENDING_APPROVAL state for Human-in-the-Loop review.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "rationale": {
+                    "type": "string",
+                    "description": "Plain-text 2-sentence treasury strategy rationale summarizing the macro catalyst and solvency-protected action; no Markdown.",
+                }
+            },
+        },
+    },
+]
+
+
+def _clean_rationale(text: str, max_len: int = 420) -> str:
+    """Strip Markdown tokens, collapse whitespace, and truncate on a sentence or word boundary."""
+    cleaned = re.sub(r"(?m)^\s{0,3}(?:#{1,6}\s+|[-*+]\s+|---+\s*$)", "", text)
+    cleaned = re.sub(r"[*_`]+", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    cut = cleaned[:max_len]
+    last_dot = max(cut.rfind(". "), cut.rfind(".\n"))
+    if last_dot >= max_len // 2:
+        return cut[: last_dot + 1].strip()
+    last_space = cut.rfind(" ")
+    if last_space > 0:
+        return cut[:last_space].rstrip(" ,;:-") + "."
+    return cut
+
+
+def _extract_call_args(step: Any) -> dict[str, Any]:
+    """Extract function_call arguments from google-genai Interactions API steps (.arguments or .args)."""
+    raw: Any = None
+    for attr in ("arguments", "args"):
+        val = getattr(step, attr, None)
+        if val is not None:
+            raw = val
+            break
+    if raw is None and hasattr(step, "model_dump"):
+        dumped = step.model_dump()
+        if isinstance(dumped, dict):
+            raw = dumped.get("arguments") or dumped.get("args")
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            return {}
+    if isinstance(raw, dict):
+        return dict(raw)
+    return {}
+
+
+def _run_gemini_interactions_loop(
+    *,
+    client: Any,
+    model: str,
+    user_goal: str,
+    emitter: TraceEmitter,
+    timeout_sec: float,
+    max_turns: int = 8,
+) -> Optional[str]:
+    """Execute multi-turn tool-calling loop via google-genai Interactions API."""
+    tool_dispatch: dict[str, Callable[..., Any]] = {
+        "assess_umkm_solvency": tool_assess_umkm_solvency,
+        "get_macro_snapshot": tool_get_macro_snapshot,
+        "evaluate_macro_catalysts": tool_evaluate_macro_catalysts,
+        "compute_target_allocation": tool_compute_target_allocation,
+        "generate_rebalance_proposal": tool_generate_rebalance_proposal,
+        "stage_hitl_approval": tool_stage_hitl_approval,
+    }
+    gen_cfg = {"thinking_level": "medium", "max_output_tokens": 1024}
+    deadline = time.monotonic() + timeout_sec
+    remaining_sec = max(5.0, min(30.0, timeout_sec))
+    interaction = client.interactions.create(
+        model=model,
+        system_instruction=AGENTIC_COPILOT_INSTRUCTIONS,
+        input=f"Execute treasury analysis and stage a HITL proposal for this UMKM goal: {user_goal}",
+        tools=GEMINI_INTERACTIONS_TOOL_DECLARATIONS,
+        generation_config=gen_cfg,
+        timeout=remaining_sec,
+    )
+    turns = 1
+    while turns < max_turns:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Exceeded {timeout_sec:.0f}s budget during Gemini Interactions turn {turns}")
+        steps = list(getattr(interaction, "steps", None) or [])
+        for step in steps:
+            if getattr(step, "type", None) == "thought":
+                text = getattr(step, "text", None) or getattr(step, "summary", None) or ""
+                if str(text).strip():
+                    emitter.emit(
+                        AgentTraceEventType.THOUGHT,
+                        "Gemini Reasoning Step",
+                        str(text).strip()[:500],
+                    )
+        fn_calls = [s for s in steps if getattr(s, "type", None) == "function_call"]
+        if not fn_calls:
+            break
+        fn_results: list[dict[str, Any]] = []
+        staged_now = False
+        for fc in fn_calls:
+            fn_name = str(getattr(fc, "name", ""))
+            call_id = str(getattr(fc, "id", ""))
+            fn_args = _extract_call_args(fc)
+            fn = tool_dispatch.get(fn_name)
+            if fn is None:
+                compact_out: Any = {"error": f"Unknown tool '{fn_name}'"}
+            else:
+                try:
+                    compact_out = fn(**fn_args)
+                    if fn_name == "stage_hitl_approval":
+                        staged_now = True
+                except TypeError as exc:
+                    compact_out = {"error": f"Argument error calling {fn_name}: {exc}"}
+            serialized = json.dumps(compact_out, default=str)[:2400]
+            fn_results.append(
+                {
+                    "type": "function_result",
+                    "name": fn_name,
+                    "call_id": call_id,
+                    "result": [{"type": "text", "text": serialized}],
+                }
+            )
+        if staged_now:
+            # Stop immediately once the proposal is staged — never send a post-stage LLM turn!
+            return None
+        remaining_sec = max(5.0, min(30.0, deadline - time.monotonic()))
+        interaction = client.interactions.create(
+            model=model,
+            previous_interaction_id=getattr(interaction, "id", None),
+            input=fn_results,
+            tools=GEMINI_INTERACTIONS_TOOL_DECLARATIONS,
+            generation_config=gen_cfg,
+            timeout=remaining_sec,
+        )
+        turns += 1
+    return getattr(interaction, "output_text", None)
+
+
+class _LegacyAntigravityPlaceholder:
+    """Removed legacy wrapper kept for reference only."""
 
     source = "antigravity-llm"
 
@@ -694,7 +903,9 @@ class TreasuryToolWorkspace:
     def generate_rebalance_proposal(self, broker_mode: str = "") -> dict[str, Any]:
         """Run 4-phase rebalancer (Solvency Gate -> Cascading SELL -> Pro-Rata BUY -> 2.5x EV Gate)."""
         t0 = time.perf_counter()
-        eff_broker = (broker_mode or self.broker_mode).upper()
+        eff_broker = (broker_mode or "").strip().upper()
+        if not eff_broker or eff_broker == "ACTIVE":
+            eff_broker = self.broker_mode.upper()
         self.emitter.emit(
             AgentTraceEventType.TOOL_CALL,
             "Calling generate_rebalance_proposal",
@@ -910,7 +1121,7 @@ class TreasuryAgentOrchestrator:
             ok, reason = probe.is_configured()
             if ok:
                 use_live_sdk = True
-                agent_engine = "ANTIGRAVITY_LLM"
+                agent_engine = "GEMINI_INTERACTIONS"
             else:
                 agent_engine = "RULE_FALLBACK"
                 fallback_reason = reason
@@ -960,20 +1171,50 @@ class TreasuryAgentOrchestrator:
         )
 
         if use_live_sdk:
+            t_llm_start = time.perf_counter()
             try:
                 self._run_with_antigravity_sdk(workspace, emitter, user_goal)
-            except Exception as exc:
-                log.warning("Live Antigravity SDK run failed (%s); completing via deterministic fallback.", exc)
-                fallback_reason = f"Live SDK fallback ({type(exc).__name__}: {exc})"
-                agent_engine = "RULE_FALLBACK"
-                workspace.agent_engine_label = agent_engine
+                elapsed_ms = (time.perf_counter() - t_llm_start) * 1000.0
                 emitter.emit(
                     AgentTraceEventType.THOUGHT,
-                    "Switching to Deterministic Rule-Based Orchestrator",
-                    fallback_reason,
-                    payload={"fallback_reason": fallback_reason},
+                    "Gemini Interactions Run Completed",
+                    f"Completed via {get_agent_model()} in {elapsed_ms / 1000.0:.2f}s.",
+                    payload={"llm_elapsed_ms": round(elapsed_ms, 1), "model": get_agent_model()},
+                    duration_ms=elapsed_ms,
                 )
-                self._run_deterministic_pipeline(workspace, emitter, use_mock=(req_mode == "MOCK"))
+            except Exception as exc:
+                elapsed_ms = (time.perf_counter() - t_llm_start) * 1000.0
+                if workspace.staged_proposal is not None:
+                    log.warning(
+                        "Post-stage error ignored (%s: %s); returning already-staged proposal %s.",
+                        type(exc).__name__,
+                        exc,
+                        workspace.staged_proposal.proposal_id,
+                    )
+                else:
+                    last_tool = next(
+                        (ev.tool_name for ev in reversed(emitter.events) if ev.tool_name),
+                        "initialization",
+                    )
+                    timeout_sec = get_llm_timeout_sec()
+                    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+                        fallback_reason = (
+                            f"Live SDK fallback (TimeoutError: LLM exceeded {timeout_sec}s budget "
+                            f"after {last_tool}; resumed remaining tools deterministically)"
+                        )
+                    else:
+                        fallback_reason = f"Live SDK fallback ({type(exc).__name__}: {exc})"
+                    log.warning("%s", fallback_reason)
+                    agent_engine = "RULE_FALLBACK"
+                    workspace.agent_engine_label = agent_engine
+                    emitter.emit(
+                        AgentTraceEventType.THOUGHT,
+                        "Switching to Deterministic Rule-Based Orchestrator",
+                        fallback_reason,
+                        payload={"fallback_reason": fallback_reason, "llm_elapsed_ms": round(elapsed_ms, 1)},
+                        duration_ms=elapsed_ms,
+                    )
+                    self._run_deterministic_pipeline(workspace, emitter, use_mock=(req_mode == "MOCK"))
         else:
             self._run_deterministic_pipeline(workspace, emitter, use_mock=(agent_engine == "MOCK_AGENT"))
 
@@ -1015,52 +1256,35 @@ class TreasuryAgentOrchestrator:
         emitter: TraceEmitter,
         user_goal: str,
     ) -> None:
-        """Execute tool-calling loop using pure top-level tools (deepcopy-safe, zero RLock references)."""
-        from google.antigravity import Agent, AgentBehavior, CapabilitiesConfig, LocalAgentConfig
-        from google.antigravity import types as ga_types
-        from google.antigravity.hooks import policy
+        """Execute tool-calling loop using direct google-genai Interactions API (gemini-3.5-flash-lite)."""
+        from google import genai
 
-        tools = get_agent_tools()
-        kwargs: dict[str, Any] = dict(
-            system_instructions=AGENTIC_COPILOT_INSTRUCTIONS,
-            tools=tools,
-            capabilities=CapabilitiesConfig(
-                enabled_tools=[],
-                enable_subagents=False,
-                agent_behavior=AgentBehavior.AUTONOMOUS,
-            ),
-            policies=[policy.allow_all()],
-        )
-        model = os.getenv("PROFIT_BOOSTER_MODEL")
+        model = get_agent_model()
         api_key = os.getenv("GEMINI_API_KEY")
-        if model:
-            kwargs["model"] = model
-        if api_key:
-            kwargs["api_key"] = api_key
+        timeout_sec = get_llm_timeout_sec()
+        client = genai.Client(api_key=api_key, http_options={"timeout": min(30_000, timeout_sec * 1000)})
 
         token = _RUN_CTX.set(workspace)
         with _ACTIVE_RUN_LOCK:
             _ACTIVE_RUN_REGISTRY[workspace.run_id] = workspace
             _ACTIVE_RUN_REGISTRY["_latest"] = workspace
-
-        async def _execute_turn() -> None:
-            async with Agent(LocalAgentConfig(**kwargs)) as agent:
-                resp = await agent.chat(
-                    f"Execute treasury analysis and stage a HITL proposal for this UMKM goal: {user_goal}"
-                )
-                async for chunk in resp.chunks:
-                    if isinstance(chunk, ga_types.Thought) and chunk.text.strip():
-                        emitter.emit(
-                            AgentTraceEventType.THOUGHT,
-                            "Model Reasoning Step",
-                            chunk.text.strip()[:500],
-                        )
-
         try:
-            asyncio.run(asyncio.wait_for(_execute_turn(), timeout=LLM_TIMEOUT_SEC))
-            # Ensure stage_hitl_approval was reached even if the model summarized early
+            final_text = _run_gemini_interactions_loop(
+                client=client,
+                model=model,
+                user_goal=user_goal,
+                emitter=emitter,
+                timeout_sec=float(timeout_sec),
+                max_turns=8,
+            )
             if workspace.staged_proposal is None:
                 workspace.stage_hitl_approval()
+            if final_text and str(final_text).strip() and workspace.staged_proposal is not None:
+                updated = workspace.staged_proposal.model_copy(
+                    update={"rationale": _clean_rationale(str(final_text))}
+                )
+                workspace.staged_proposal = updated
+                self.storage.save_proposal(updated)
         finally:
             _RUN_CTX.reset(token)
             with _ACTIVE_RUN_LOCK:
@@ -1146,38 +1370,76 @@ def _get_active_workspace() -> TreasuryToolWorkspace:
     raise RuntimeError("No active TreasuryToolWorkspace bound to current agent execution context.")
 
 
-def tool_assess_umkm_solvency(profile_id: str = "active") -> dict[str, Any]:
+def tool_assess_umkm_solvency(profile_id: str = "active", **kwargs: Any) -> dict[str, Any]:
     """Assess UMKM 3-Bucket solvency waterfall and operational IDR runway firewall."""
     return _get_active_workspace().assess_umkm_solvency(profile_id)
 
 
-def tool_get_macro_snapshot() -> dict[str, Any]:
-    """Fetch or load cached US & Indonesian macro indicators (UST 10Y, JGB, CPI, BI JISDOR, FedWatch)."""
-    return _get_active_workspace().get_macro_snapshot()
+def tool_get_macro_snapshot(**kwargs: Any) -> dict[str, Any]:
+    """Fetch or load cached US & Indonesian macro indicators (compact LLM summary; full provenance stored in trace)."""
+    raw = _get_active_workspace().get_macro_snapshot()
+    return {
+        k: (v.get("value") if isinstance(v, dict) and "value" in v else v)
+        for k, v in raw.items()
+        if k in ("treasury_10y", "cpi", "fed_funds", "bps_cpi_id", "bi_jisdor", "fedwatch", "econ_calendar")
+    }
 
 
-def tool_evaluate_macro_catalysts() -> list[dict[str, Any]]:
+def tool_evaluate_macro_catalysts(**kwargs: Any) -> list[dict[str, Any]]:
     """Extract cited macro & FX vulnerability catalysts with source provenance URLs."""
     return _get_active_workspace().evaluate_macro_catalysts()
 
 
 def tool_compute_target_allocation(
-    regime: str,
-    conviction_score: float,
+    regime: Optional[str] = None,
+    conviction_score: Optional[float] = None,
     rationale: str = "",
+    **kwargs: Any,
 ) -> dict[str, Any]:
     """Compute deterministic target allocation weights across global sovereign & FX sleeves."""
-    return _get_active_workspace().compute_target_allocation(regime, conviction_score, rationale)
+    ws = _get_active_workspace()
+    eff_regime = regime or kwargs.get("macro_regime")
+    eff_conv = conviction_score if conviction_score is not None else kwargs.get("conviction", kwargs.get("confidence"))
+    if eff_regime is None or eff_conv is None:
+        if ws.snapshot is None:
+            ws.get_macro_snapshot()
+        curr_w = {p.ticker: p.weight_pct for p in ws.valuation.positions} if ws.valuation else {}
+        fallback = RuleBasedAnalyst().analyze(ws.snapshot, curr_w)
+        if eff_regime is None:
+            eff_regime = fallback.output.macro_regime.value
+        if eff_conv is None:
+            eff_conv = fallback.output.conviction_score
+        if not rationale:
+            rationale = fallback.output.rationale
+    return ws.compute_target_allocation(str(eff_regime), float(eff_conv), str(rationale or ""))
 
 
-def tool_generate_rebalance_proposal(broker_mode: str = "") -> dict[str, Any]:
-    """Generate deterministic SELL -> BUY -> HOLD rebalance orders with ATR brackets & friction math."""
-    return _get_active_workspace().generate_rebalance_proposal(broker_mode)
+def tool_generate_rebalance_proposal(broker_mode: str = "", **kwargs: Any) -> dict[str, Any]:
+    """Generate deterministic SELL -> BUY -> HOLD rebalance orders (compact LLM summary; full orders stored in trace)."""
+    raw = _get_active_workspace().generate_rebalance_proposal(broker_mode)
+    return {
+        "mode": raw.get("mode"),
+        "sells": raw.get("sells"),
+        "buys": raw.get("buys"),
+        "holds": raw.get("holds"),
+        "instruction_summary": [
+            f"{i.get('action')} {i.get('pluang_ticker')} ${i.get('total_value', 0):.2f} ({i.get('order_type', 'LIMIT')})"
+            for i in (raw.get("instructions") or [])
+        ],
+        "one_way_friction_usd": (raw.get("fee_summary") or {}).get("total_one_way_friction_usd"),
+        "ev_ratio": (raw.get("fee_summary") or {}).get("ev_ratio"),
+    }
 
 
-def tool_stage_hitl_approval() -> dict[str, Any]:
+def tool_stage_hitl_approval(rationale: str = "", **kwargs: Any) -> dict[str, Any]:
     """Persist the ExecutionProposal in PENDING_APPROVAL state for Human-in-the-Loop review."""
-    return _get_active_workspace().stage_hitl_approval()
+    ws = _get_active_workspace()
+    res = ws.stage_hitl_approval()
+    if rationale and str(rationale).strip() and ws.staged_proposal is not None:
+        updated = ws.staged_proposal.model_copy(update={"rationale": _clean_rationale(str(rationale))})
+        ws.staged_proposal = updated
+        ws.storage.save_proposal(updated)
+    return res
 
 
 def get_agent_tools() -> list[Callable[..., Any]]:

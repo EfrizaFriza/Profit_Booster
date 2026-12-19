@@ -165,7 +165,7 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
         active_engine = (
             "MOCK_AGENT"
             if cfg.agent_mode.value == "MOCK"
-            else ("ANTIGRAVITY_LLM" if (cfg.agent_mode.value == "AUTO" and llm_ready) else "RULE_FALLBACK")
+            else ("GEMINI_INTERACTIONS" if (cfg.agent_mode.value == "AUTO" and llm_ready) else "RULE_FALLBACK")
         )
         return {
             "status": "ok",
