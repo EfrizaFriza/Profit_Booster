@@ -81,6 +81,21 @@ class DriftToggleRequest(BaseModel):
     enabled: bool
     drift_pct: float = Field(default=0.025, ge=0.0, le=0.50)
 
+class HoldingInputItem(BaseModel):
+    ticker: str
+    asset_class: str = "US_EQUITY"
+    input_mode: str = Field(default="VALUE", description="VALUE or UNITS")
+    value_amount: Optional[float] = Field(default=None, ge=0.0)
+    value_currency: str = Field(default="IDR")  # "IDR" | "USD"
+    units: Optional[float] = Field(default=None, ge=0.0)
+    avg_cost_usd: Optional[float] = Field(default=None, ge=0.0)
+
+
+class PortfolioUpdateRequest(BaseModel):
+    cash_usd: float = Field(default=0.0, ge=0.0)
+    cash_idr: float = Field(default=0.0, ge=0.0)
+    holdings: list[HoldingInputItem] = Field(default_factory=list)
+
 
 class AppContext:
     """Dependency container holding active storage, per-user mock brokers, and cache paths."""
@@ -236,11 +251,17 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
     def get_umkm_profile(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
         c = _ctx()
         store = c.storage_for(user.uid)
+        if not store.is_profile_initialized():
+            return {"initialized": False, "profile": None, "solvency": None}
         prof = store.load_umkm_profile()
         pm = c.build_pm(user.uid)
         val = pm.valuate()
         sol = assess_solvency(prof, pm.portfolio, val)
-        return {"profile": prof.model_dump(mode="json"), "solvency": sol.model_dump(mode="json")}
+        return {
+            "initialized": True,
+            "profile": prof.model_dump(mode="json"),
+            "solvency": sol.model_dump(mode="json"),
+        }
 
     @app.put("/api/umkm/profile")
     def update_umkm_profile(
@@ -413,19 +434,207 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
     def get_portfolio(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
         c = _ctx()
         store = c.storage_for(user.uid)
-        prof = store.load_umkm_profile()
         pm = c.build_pm(user.uid)
         tickers = set(pm.portfolio.holdings.keys()) | set(ASSET_REGISTRY.keys())
         for m in TRANSLATION_TABLE.values():
             tickers.add(m["primary"])
         quotes, fx = pm.fetch_prices(tickers)
         val = pm.valuate(prices=quotes, fx=fx)
+        if not store.is_profile_initialized():
+            return {
+                "initialized": False,
+                "portfolio": pm.portfolio.model_dump(mode="json"),
+                "valuation": val.model_dump(mode="json"),
+                "solvency": None,
+            }
+        prof = store.load_umkm_profile()
         sol = assess_solvency(prof, pm.portfolio, val)
         return {
+            "initialized": True,
             "portfolio": pm.portfolio.model_dump(mode="json"),
             "valuation": val.model_dump(mode="json"),
             "solvency": sol.model_dump(mode="json"),
         }
+
+    @app.get("/api/catalog/pluang")
+    def get_pluang_catalog(
+        q: str = Query(default=""),
+        asset_class: Optional[str] = Query(default=None),
+    ) -> dict[str, Any]:
+        from app.pluang_catalog import search_pluang_catalog
+
+        assets = search_pluang_catalog(query=q, asset_class=asset_class)
+        return {"assets": [a.model_dump(mode="json") for a in assets]}
+
+    @app.get("/api/catalog/quote")
+    def get_catalog_quote(
+        ticker: str = Query(...),
+        asset_class: str = Query(default="US_EQUITY"),
+        user: AuthenticatedUser = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        from app.pluang_catalog import get_catalog_asset, resolve_yf_symbol, validate_spot_ticker_and_class
+
+        try:
+            sym, ac = validate_spot_ticker_and_class(ticker, asset_class)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        c = _ctx()
+        pm = c.build_pm(user.uid)
+        yf_sym = resolve_yf_symbol(sym, ac)
+        raw_quotes = pm.price_provider([yf_sym, "IDR=X"])
+        fx_q = raw_quotes.get("IDR=X")
+        fx = fx_q[0] if (fx_q and fx_q[0] > 0) else 18400.0
+
+        price_usd: Optional[float] = None
+        source = "unavailable"
+        q = raw_quotes.get(yf_sym)
+        if q is not None:
+            raw_px, source = q
+            if ac == "IDX_EQUITY" or yf_sym.endswith(".JK"):
+                price_usd = round(raw_px / fx, 6)
+            elif ac == "DIGITAL_GOLD" or yf_sym == "GC=F":
+                from app.pluang_catalog import TROY_OZ_TO_GRAMS
+
+                price_usd = round(raw_px / TROY_OZ_TO_GRAMS, 4)
+            else:
+                price_usd = round(float(raw_px), 6)
+        else:
+            cat = get_catalog_asset(sym)
+            if cat and cat.fallback_price_usd:
+                price_usd = float(cat.fallback_price_usd)
+                source = "catalog_fallback"
+
+        return {
+            "ticker": sym,
+            "asset_class": ac,
+            "price_usd": price_usd,
+            "price_idr": round(price_usd * fx, 2) if price_usd is not None else None,
+            "usdidr": fx,
+            "source": source,
+        }
+
+    @app.put("/api/portfolio")
+    def update_portfolio(
+        req: PortfolioUpdateRequest,
+        user: AuthenticatedUser = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        from app.config import AssetClass, DEFAULT_FALLBACK_USDIDR
+        from app.models import Holding, Portfolio
+        from app.pluang_catalog import (
+            TROY_OZ_TO_GRAMS,
+            get_catalog_asset,
+            resolve_yf_symbol,
+            validate_spot_ticker_and_class,
+        )
+
+        c = _ctx()
+        store = c.storage_for(user.uid)
+        pm = c.build_pm(user.uid)
+        existing = store.load_portfolio()
+
+        # Validate & gather symbols to price for VALUE -> units derivation
+        validated: list[tuple[str, str, HoldingInputItem]] = []
+        yf_lookup: dict[str, tuple[str, str]] = {}
+        for item in req.holdings:
+            try:
+                sym, ac = validate_spot_ticker_and_class(item.ticker, item.asset_class)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            validated.append((sym, ac, item))
+            yf_lookup[sym] = (resolve_yf_symbol(sym, ac), ac)
+
+        raw_quotes = pm.price_provider(list({v[0] for v in yf_lookup.values()}) + ["IDR=X"])
+        fx_q = raw_quotes.get("IDR=X")
+        fx = fx_q[0] if (fx_q and fx_q[0] > 0) else DEFAULT_FALLBACK_USDIDR
+
+        new_holdings: dict[str, Holding] = {}
+        for sym, ac, item in validated:
+            yf_sym, _ = yf_lookup[sym]
+            q = raw_quotes.get(yf_sym)
+            live_px_usd: Optional[float] = None
+            if q is not None:
+                raw_px = float(q[0])
+                if ac == "IDX_EQUITY" or yf_sym.endswith(".JK"):
+                    live_px_usd = raw_px / fx
+                elif ac == "DIGITAL_GOLD" or yf_sym == "GC=F":
+                    live_px_usd = raw_px / TROY_OZ_TO_GRAMS
+                else:
+                    live_px_usd = raw_px
+            if not live_px_usd or live_px_usd <= 0:
+                cat = get_catalog_asset(sym)
+                if cat and cat.fallback_price_usd:
+                    live_px_usd = float(cat.fallback_price_usd)
+
+            mode = (item.input_mode or "VALUE").strip().upper()
+            if mode == "VALUE":
+                val_amt = float(item.value_amount or 0.0)
+                if val_amt <= 0:
+                    continue
+                val_usd = (val_amt / fx) if item.value_currency.strip().upper() == "IDR" else val_amt
+                ref_px = (
+                    float(item.avg_cost_usd)
+                    if (item.avg_cost_usd and item.avg_cost_usd > 0)
+                    else (live_px_usd or 1.0)
+                )
+                units = round(val_usd / ref_px, 8)
+                avg_cost = round(ref_px, 6)
+            else:
+                units = float(item.units or 0.0)
+                if units <= 0:
+                    continue
+                avg_cost = (
+                    float(item.avg_cost_usd)
+                    if (item.avg_cost_usd and item.avg_cost_usd > 0)
+                    else (live_px_usd or 1.0)
+                )
+
+            new_holdings[sym] = Holding(
+                units=units,
+                avg_cost=avg_cost,
+                asset_class=AssetClass(ac),
+            )
+
+        updated_port = Portfolio(
+            cash_usd=round(req.cash_usd, 4),
+            cash_idr=round(req.cash_idr, 2),
+            holdings=new_holdings,
+            trade_history=existing.trade_history,
+        )
+        store.save_portfolio(updated_port)
+        store.append_audit_log(
+            AuditLogEntry(
+                audit_id=f"aud_{uuid.uuid4().hex[:10]}",
+                actor="HUMAN_OPERATOR",
+                action="PORTFOLIO_UPDATED",
+                status="SAVED",
+                summary=(
+                    f"Updated Pluang cash (${updated_port.cash_usd:,.2f}) and "
+                    f"{len(updated_port.holdings)} spot holding(s): {', '.join(sorted(updated_port.holdings)) or 'none'}."
+                ),
+            )
+        )
+
+        pm = c.build_pm(user.uid)
+        tickers = set(pm.portfolio.holdings.keys()) | set(ASSET_REGISTRY.keys())
+        quotes, fx_out = pm.fetch_prices(tickers)
+        val = pm.valuate(prices=quotes, fx=fx_out)
+        initialized = store.is_profile_initialized()
+        sol = assess_solvency(store.load_umkm_profile(), pm.portfolio, val) if initialized else None
+        return {
+            "initialized": initialized,
+            "portfolio": pm.portfolio.model_dump(mode="json"),
+            "valuation": val.model_dump(mode="json"),
+            "solvency": sol.model_dump(mode="json") if sol else None,
+        }
+
+    @app.post("/api/workspace/reset")
+    def reset_workspace(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
+        c = _ctx()
+        store = c.storage_for(user.uid)
+        store.reset_workspace()
+        c.mock_broker_for(user.uid).set_simulated_drift(False)
+        return {"status": "RESET", "initialized": False}
 
     @app.get("/api/macro")
     def get_macro() -> dict[str, Any]:
@@ -447,6 +656,12 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
     ) -> dict[str, Any]:
         c = _ctx()
         store = c.storage_for(user.uid)
+        if not store.is_profile_initialized():
+            raise HTTPException(
+                status_code=400,
+                detail="Enter your UMKM balance sheet inputs (or load a Sample Business) before running the Treasury Agent.",
+        )
+
         orchestrator = TreasuryAgentOrchestrator(
             storage=store,
             price_cache_path=c.price_cache_path,

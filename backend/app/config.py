@@ -161,6 +161,8 @@ class AssetClass(str, Enum):
     CRYPTO = "CRYPTO"
     US_EQUITY = "US_EQUITY"
     MUTUAL_FUND = "MUTUAL_FUND"
+    IDX_EQUITY = "IDX_EQUITY"
+    DIGITAL_GOLD = "DIGITAL_GOLD"
 
 
 class Bucket(str, Enum):
@@ -286,6 +288,42 @@ def _pluang_schedule() -> dict[AssetClass, dict[Side, FeeComponentSchedule]]:
                 regime_note="Legacy RDPU Liquidation (0% redemption fee, non-taxable return)",
             ),
         },
+        AssetClass.IDX_EQUITY: {
+            Side.BUY: FeeComponentSchedule(
+                spread_pct=0.0010,
+                tax_ppn_pct=0.00013874,      # 11% VAT on brokerage + BEI/KSEI levy
+                tax_pph_pct=0.0,
+                platform_fee_pct=0.00096126, # Pluang IDX stock commission
+                regulatory_fee_pct=0.0004,   # 0.03% BEI/KSEI + 0.01% KPEI = 0.15% all-in buy
+                regime_note="Pluang IDX Stock Buy (0.15% all-in incl. BEI/KSEI/KPEI & 11% VAT; e-Meterai Rp 10k if daily > Rp 10M)",
+            ),
+            Side.SELL: FeeComponentSchedule(
+                spread_pct=0.0010,
+                tax_ppn_pct=0.00013874,
+                tax_pph_pct=0.0010,          # 0.10% PPh Final on IDX stock sale
+                platform_fee_pct=0.00096126,
+                regulatory_fee_pct=0.0004,   # = 0.25% all-in sell
+                regime_note="Pluang IDX Stock Sell (0.25% all-in incl. 0.10% PPh Final & BEI/KSEI/KPEI)",
+            ),
+        },
+        AssetClass.DIGITAL_GOLD: {
+            Side.BUY: FeeComponentSchedule(
+                spread_pct=0.0150,           # ~1.50% half-spread on Pluang Emas Digital
+                tax_ppn_pct=0.000165,        # 11% VAT on 0.15% ICDX/ICH fee
+                tax_pph_pct=0.0,
+                platform_fee_pct=0.0,
+                regulatory_fee_pct=0.0015,   # 0.15% ICDX/ICH clearing fee
+                regime_note="Pluang Emas Digital Buy (0.15% ICDX/ICH + 11% VAT on fee + floating spread)",
+            ),
+            Side.SELL: FeeComponentSchedule(
+                spread_pct=0.0150,
+                tax_ppn_pct=0.0,
+                tax_pph_pct=0.0,
+                platform_fee_pct=0.0,
+                regulatory_fee_pct=0.0,
+                regime_note="Pluang Emas Digital Sell (0% platform/third-party fee + floating spread)",
+            ),
+        },
     }
 
 
@@ -357,6 +395,9 @@ def _alpaca_paper_schedule() -> dict[AssetClass, dict[Side, FeeComponentSchedule
             ),
         },
         AssetClass.MUTUAL_FUND: _pluang_schedule()[AssetClass.MUTUAL_FUND],
+        AssetClass.IDX_EQUITY: _pluang_schedule()[AssetClass.IDX_EQUITY],
+        AssetClass.DIGITAL_GOLD: _pluang_schedule()[AssetClass.DIGITAL_GOLD],
+
     }
 
 
@@ -374,6 +415,9 @@ UNIT_PRECISION: dict[AssetClass, int] = {
     AssetClass.CRYPTO: 8,
     AssetClass.US_EQUITY: 6,
     AssetClass.MUTUAL_FUND: 4,
+    AssetClass.IDX_EQUITY: 0,
+    AssetClass.DIGITAL_GOLD: 4,
+
 }
 
 

@@ -18,7 +18,9 @@ import type {
   SolvencyAssessment,
   UMKMProfile,
   Valuation,
-  AuthUserState
+  AuthUserState,
+  PluangCatalogAsset,
+  PortfolioUpdatePayload
 } from './types';
 
 const DEFAULT_GOAL_BY_SCENARIO: Record<string, string> = {
@@ -31,15 +33,16 @@ const DEFAULT_GOAL_BY_SCENARIO: Record<string, string> = {
 };
 
 export const App: React.FC = () => {
+  const [catalog, setCatalog] = useState<PluangCatalogAsset[]>([]);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [authUser, setAuthUser] = useState<AuthUserState | null>(null);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [recheckDays, setRecheckDays] = useState<number>(7);
   const [scenarios, setScenarios] = useState<ScenarioMeta[]>([]);
-  const [activeScenarioId, setActiveScenarioId] = useState<string | null>(
-    'preset_1_roastery_hedge'
+  const [activeScenarioId, setActiveScenarioId] = useState<string | null>(null);
+  const [goal, setGoal] = useState<string>(
+    'Protect operational IDR payroll runway and hedge idle excess surplus against USD/IDR & inflation risk.'
   );
-  const [goal, setGoal] = useState<string>(DEFAULT_GOAL_BY_SCENARIO.preset_1_roastery_hedge);
 
   const [profile, setProfile] = useState<UMKMProfile | null>(null);
   const [solvency, setSolvency] = useState<SolvencyAssessment | null>(null);
@@ -106,33 +109,42 @@ export const App: React.FC = () => {
   }, []);
 
   const refreshCoreState = useCallback(async () => {
-    const [h, sc, profRes, portRes, macroRes, propRes, audRes, latestRun] = await Promise.all([
-      api.getHealth(),
-      api.getScenarios(),
-      api.getProfile(),
-      api.getPortfolio(),
-      api.getMacro(),
-      api.getProposals(),
-      api.getAuditLog(),
-      api.getLatestRun(),
-    ]);
+    const [h, sc, catRes, profRes, portRes, macroRes, propRes, audRes, latestRun] =
+      await Promise.all([
+        api.getHealth(),
+        api.getScenarios(),
+        api.getPluangCatalog(),
+        api.getProfile(),
+        api.getPortfolio(),
+        api.getMacro(),
+        api.getProposals(),
+        api.getAuditLog(),
+        api.getLatestRun(),
+      ]);
     setHealth(h);
     setScenarios(sc.scenarios);
+    setCatalog(catRes.assets);
     setProfile(profRes.profile);
     if (profRes.profile?.recheck_days) {
       setRecheckDays(profRes.profile.recheck_days);
     }
-    const bName = (profRes.profile?.business_name || '').toLowerCase();
-    const inferredId = bName.includes('rempah')
-      ? 'preset_3_calm_hold'
-      : bName.includes('tekstil')
-        ? 'preset_2_equipment_recall'
-        : bName.includes('kopi nusantara')
-          ? 'preset_1_roastery_hedge'
-          : null;
-    if (inferredId) {
-      setActiveScenarioId(inferredId);
-      setGoal(DEFAULT_GOAL_BY_SCENARIO[inferredId] || DEFAULT_GOAL_BY_SCENARIO.preset_1_roastery_hedge);
+    if (!profRes.profile) {
+      setActiveScenarioId(null);
+    } else {
+      const bName = (profRes.profile.business_name || '').toLowerCase();
+      const inferredId = bName.includes('rempah')
+        ? 'preset_3_calm_hold'
+        : bName.includes('tekstil')
+          ? 'preset_2_equipment_recall'
+          : bName.includes('kopi nusantara')
+            ? 'preset_1_roastery_hedge'
+            : null;
+      if (inferredId) {
+        setActiveScenarioId(inferredId);
+        setGoal(
+          DEFAULT_GOAL_BY_SCENARIO[inferredId] || DEFAULT_GOAL_BY_SCENARIO.preset_1_roastery_hedge
+        );
+      }
     }
     setSolvency(portRes.solvency);
     setValuation(portRes.valuation);
@@ -254,6 +266,47 @@ export const App: React.FC = () => {
       setIsSavingProfile(false);
     }
   };
+
+  const handleSavePortfolio = async (payload: PortfolioUpdatePayload) => {
+    setErrorBanner(null);
+    setIsSavingProfile(true);
+    try {
+      const res = await api.updatePortfolio(payload);
+      setValuation(res.valuation);
+      setSolvency(res.solvency);
+      const aud = await api.getAuditLog();
+      setAuditLog(aud.entries);
+      setActionNotice(
+        `Saved Pluang USD cash ($${res.valuation.cash_usd.toFixed(2)}) & ${res.valuation.positions.length} spot holding(s).`
+      );
+    } catch (err: unknown) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to save portfolio');
+      throw err;
+    } finally {
+      setIsSavingProfile(false);
+    }
+  };
+
+  const handleResetWorkspace = async () => {
+    setErrorBanner(null);
+    setIsSavingProfile(true);
+    try {
+      await api.resetWorkspace();
+      setProfile(null);
+      setSolvency(null);
+      setProposal(null);
+      setRunId(null);
+      setTraceEvents([]);
+      setActiveScenarioId(null);
+      await refreshCoreState();
+      setActionNotice('Workspace cleared back to blank inputs.');
+    } catch (err: unknown) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to reset workspace');
+    } finally {
+      setIsSavingProfile(false);
+    }
+  };
+
 
   const handleUploadCsv = async (file: File) => {
     setErrorBanner(null);
@@ -467,7 +520,10 @@ export const App: React.FC = () => {
             solvency={solvency}
             valuation={valuation}
             macro={macro}
+            catalog={catalog}
             onSaveProfile={handleSaveProfile}
+            onSavePortfolio={handleSavePortfolio}
+            onResetWorkspace={handleResetWorkspace}
             onUploadCsv={handleUploadCsv}
             isSaving={isSavingProfile}
           />

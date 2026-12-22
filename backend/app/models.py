@@ -216,6 +216,7 @@ class SolvencyAssessment(BaseModel):
 class Holding(BaseModel):
     units: float = Field(ge=0)
     avg_cost: float = Field(ge=0)
+    asset_class: Optional[AssetClass] = None
 
 
 class TradeRecord(BaseModel):

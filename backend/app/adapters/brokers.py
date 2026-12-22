@@ -235,23 +235,87 @@ class MockBrokerAdapter:
 
 class ManualTicketAdapter:
     """
-    Produces structured, copyable Indonesian RDPU / SBN / Pluang manual execution tickets.
-    Ideal for non-API retail instruments (Reksadana Pasar Uang, SBN Ritel, Pluang Digital Gold).
+    Produces structured, copyable OJK-compliant Pluang manual execution tickets.
+    Supports any spot Pluang holding (US ETF/Stock, IDX Stock, Crypto, Digital Gold, RDPU)
+    and integrates with the pre-commit drift simulator for live guardrail testing.
     """
 
     mode_name = "MANUAL_TICKET"
 
-    def __init__(self, price_cache_path: Path = PRICE_CACHE_PATH):
+    def __init__(
+        self,
+        price_cache_path: Path = PRICE_CACHE_PATH,
+        storage: Optional[Any] = None,
+        drift_source: Optional[MockBrokerAdapter] = None,
+    ):
         self.price_cache_path = Path(price_cache_path)
+        self.storage = storage
+        self._drift_source = drift_source
         self._tickets: dict[str, BrokerOrderReceipt] = {}
         self._by_idem: dict[str, BrokerOrderReceipt] = {}
 
     def get_account_balances(self) -> dict[str, Any]:
-        return {"broker": "MANUAL_TICKET", "note": "Non-custodial manual execution ticket generator"}
+        return {"broker": "MANUAL_TICKET", "note": "Non-custodial OJK Pluang manual ticket generator"}
 
     def get_quote(self, symbol: str) -> dict[str, Any]:
-        px = _lookup_cached_price(symbol, cache_path=self.price_cache_path)
-        return {"symbol": symbol.upper(), "mid_price": px, "bid": px, "ask": px, "source": "reference_nav"}
+        sym = symbol.upper()
+        is_fx = sym in ("IDR=X", "USDIDR")
+        px: Optional[float] = None
+        src = "reference_nav"
+
+        try:
+            px = _lookup_cached_price(sym, cache_path=self.price_cache_path)
+        except ValueError:
+            px = None
+
+        if px is None and not get_runtime_settings().offline_mode and not is_fx:
+            try:
+                from app.pluang_catalog import TROY_OZ_TO_GRAMS, get_catalog_asset, resolve_yf_symbol
+
+                cat = get_catalog_asset(sym)
+                ac = cat.asset_class if cat else "US_EQUITY"
+                if self.storage is not None:
+                    h = self.storage.load_portfolio().holdings.get(sym)
+                    if h and h.asset_class:
+                        ac = h.asset_class.value
+                yf_sym = resolve_yf_symbol(sym, ac)
+                provider = YFinancePriceProvider(cache_path=self.price_cache_path, offline=False)
+                q = provider([yf_sym]).get(yf_sym)
+                if q:
+                    raw_px, src = q
+                    if ac == "IDX_EQUITY" or yf_sym.endswith(".JK"):
+                        fx = _lookup_cached_price("IDR=X", cache_path=self.price_cache_path)
+                        px = round(raw_px / fx, 6)
+                    elif ac == "DIGITAL_GOLD" or yf_sym == "GC=F":
+                        px = round(raw_px / TROY_OZ_TO_GRAMS, 4)
+                    else:
+                        px = float(raw_px)
+            except Exception:
+                px = None
+
+        if px is None and self.storage is not None:
+            h = self.storage.load_portfolio().holdings.get(sym)
+            if h and h.avg_cost > 0:
+                px = float(h.avg_cost)
+                src = "portfolio_cost"
+
+        if px is None:
+            from app.pluang_catalog import get_catalog_asset
+
+            cat = get_catalog_asset(sym)
+            if cat and cat.fallback_price_usd:
+                px = float(cat.fallback_price_usd)
+                src = "catalog_fallback"
+
+        if px is None:
+            raise ValueError(f"No quote available for symbol '{symbol}'")
+
+        if self._drift_source is not None and not is_fx:
+            drift_state = self._drift_source.get_drift_state()
+            if drift_state.get("enabled"):
+                px = round(px * (1.0 + float(drift_state.get("drift_pct", 0.025))), 6)
+
+        return {"symbol": sym, "mid_price": px, "bid": px, "ask": px, "source": src}
 
     def preview_order(self, instruction: TradeInstruction) -> ExecutionResult:
         px = float(self.get_quote(instruction.pluang_ticker)["mid_price"])
@@ -270,20 +334,29 @@ class ManualTicketAdapter:
             return self._by_idem[composite_key]
 
         exec_res = self.preview_order(instruction)
-        fx = _lookup_cached_price("IDR=X", cache_path=self.price_cache_path)
+        fx = float(self.get_quote("IDR=X")["mid_price"])
         amount_idr = round(exec_res.gross_value * fx, 0)
         order_id = f"ticket_{uuid.uuid4().hex[:10]}"
         target_instrument = instruction.pluang_alt if instruction.pluang_alt != "-" else instruction.pluang_ticker
         ticket_payload = {
             "ticket_id": order_id,
+            "platform": "Pluang (OJK / Bappebti Regulated — Manual Execution)",
             "action": instruction.action,
-            "reference_ticker": instruction.pluang_ticker,
+            "order_type": instruction.order_type,
+            "ticker": instruction.pluang_ticker,
+            "asset_class": (instruction.asset_class.value if instruction.asset_class else "US_EQUITY"),
             "indonesian_instrument": target_instrument,
+            "units": round(exec_res.units, 6),
+            "limit_price_usd": instruction.limit_price,
+            "stop_loss_usd": instruction.stop_loss_price,
+            "take_profit_usd": instruction.take_profit_price,
             "amount_idr": amount_idr,
             "amount_usd_equiv": round(exec_res.gross_value, 2),
             "fx_reference_usdidr": fx,
-            "cutoff_reminder_wib": "Submit before 13:00 WIB on Bursa Efek Indonesia business days for T+0 RDPU NAV.",
+            "est_fee_usd": round(exec_res.fee_usd, 4),
             "tax_treatment": exec_res.tax_regime_note,
+            "reminder": "Verify live quote, spread & FX rate inside the Pluang app before confirming.",
+            "cutoff_reminder_wib": "Submit before 13:00 WIB on Bursa Efek Indonesia business days for T+0 RDPU NAV.",
         }
         receipt = BrokerOrderReceipt(
             order_id=order_id,
@@ -291,6 +364,13 @@ class ManualTicketAdapter:
             broker_mode=self.mode_name,
             symbol=instruction.pluang_ticker.upper(),
             side=instruction.action,  # type: ignore[arg-type]
+            order_type=instruction.order_type,
+            order_class=instruction.order_class,
+            bracket_mode=instruction.bracket_mode,
+            limit_price=instruction.limit_price,
+            stop_loss_price=instruction.stop_loss_price,
+            take_profit_price=instruction.take_profit_price,
+            execution_venue="PLUANG_OJK_MANUAL_TICKET",
             requested_units=instruction.units,
             filled_units=round(exec_res.units, 8),
             mid_price_usd=exec_res.mid_price,
@@ -312,7 +392,6 @@ class ManualTicketAdapter:
 
     def get_order_status(self, order_id: str) -> Optional[BrokerOrderReceipt]:
         return self._tickets.get(order_id)
-
 
 class AlpacaPaperAdapter:
     """
@@ -1295,7 +1374,11 @@ def build_broker_adapter(
     if cfg.execution_mode is ExecutionMode.MOCK:
         return mock_singleton or MockBrokerAdapter(storage=storage, fee_profile=cfg.broker_fee_profile)
     if cfg.execution_mode is ExecutionMode.MANUAL_TICKET:
-        return ManualTicketAdapter()
+        return ManualTicketAdapter(
+            price_cache_path=mock_singleton.price_cache_path if mock_singleton else PRICE_CACHE_PATH,
+            storage=storage,
+            drift_source=mock_singleton,
+        )
     if cfg.execution_mode is ExecutionMode.ALPACA_PAPER:
         return AlpacaPaperAdapter()
     if cfg.execution_mode is ExecutionMode.INDODAX_LIVE:

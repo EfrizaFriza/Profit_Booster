@@ -7,16 +7,19 @@ import {
   FileSpreadsheet,
   Info,
   Lock,
+  RotateCcw,
   Save,
   Shield,
-  TrendingUp,
   Wallet,
 } from 'lucide-react';
 import { api } from '../api';
-import { formatIdr, formatPct, formatUsd } from '../format';
+import { formatIdr, formatUsd } from '../format';
+import { PortfolioEditorSection } from './PortfolioEditorSection';
 import type {
   AdvancedCFOInputs,
   MacroSnapshot,
+  PluangCatalogAsset,
+  PortfolioUpdatePayload,
   SolvencyAssessment,
   UMKMProfile,
   Valuation,
@@ -27,8 +30,11 @@ interface Props {
   solvency: SolvencyAssessment | null;
   valuation: Valuation | null;
   macro: MacroSnapshot | null;
+  catalog: PluangCatalogAsset[];
   onSaveProfile: (updated: UMKMProfile) => Promise<void>;
+  onSavePortfolio: (payload: PortfolioUpdatePayload) => Promise<void>;
   onUploadCsv: (file: File) => Promise<void>;
+  onResetWorkspace: () => Promise<void>;
   isSaving: boolean;
 }
 
@@ -75,6 +81,28 @@ function cccPreviewMultiplier(days: number | null): string {
   return '3.0x Burn (Heavy Inventory)';
 }
 
+function blankProfileDraft(): UMKMProfile {
+  return {
+    profile_id: 'custom-umkm',
+    business_name: '',
+    sector: 'General Commerce',
+    input_mode: 'SIMPLE',
+    liquid_cash_idr: 0,
+    monthly_opex_idr: 0,
+    payables_30d_idr: 0,
+    revenue_stddev_idr: 0,
+    imported_cogs_pct: 0,
+    target_runway_months: 2.0,
+    volatility_buffer_k: 1.5,
+    cash_sweep_months: 1.0,
+    max_crypto_pct_bucket3: 12.0,
+    max_position_drawdown_pct: 8.0,
+    shariah_compliant_only: false,
+    recheck_days: 7,
+    advanced_cfo: null,
+  };
+}
+
 export const LeftSolvencyColumn: React.FC<Props> = ({
   profile,
   solvency,
@@ -83,12 +111,24 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
   onSaveProfile,
   onUploadCsv,
   isSaving,
+  catalog,
+  onSavePortfolio,
+  onResetWorkspace
 }) => {
-  const [draft, setDraft] = useState<UMKMProfile | null>(profile);
+  const [draft, setDraft] = useState<UMKMProfile>(profile ?? blankProfileDraft());
+  const [isBlankForm, setIsBlankForm] = useState<boolean>(profile === null);
+  const [validationError, setValidationError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    setDraft(profile);
+    setValidationError(null);
+    if (profile) {
+      setDraft(profile);
+      setIsBlankForm(false);
+    } else {
+      setDraft(blankProfileDraft());
+      setIsBlankForm(true);
+    }
   }, [profile]);
 
   const setInputMode = (mode: 'SIMPLE' | 'ADVANCED_CFO') => {
@@ -102,11 +142,12 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
   };
 
   const handleField = (key: keyof UMKMProfile, raw: string) => {
-    if (!draft) return;
+    setValidationError(null);
     if (key === 'business_name' || key === 'sector') {
       setDraft({ ...draft, [key]: raw });
       return;
     }
+    setIsBlankForm(false);
     const num = Number(raw);
     setDraft({ ...draft, [key]: Number.isFinite(num) ? Math.max(0, num) : 0 });
   };
@@ -135,8 +176,16 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!draft) return;
-    await onSaveProfile(draft);
+    if (!draft.business_name.trim()) {
+      setValidationError('Please enter your business name.');
+      return;
+    }
+    if (draft.monthly_opex_idr <= 0) {
+      setValidationError('Monthly OPEX must be greater than Rp 0 to compute runway.');
+      return;
+    }
+    setValidationError(null);
+    await onSaveProfile({ ...draft, business_name: draft.business_name.trim() });
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -205,157 +254,167 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
           )}
         </div>
 
-        {solvency?.runway_breach && (
-          <div className="rounded-xl bg-rose-950/70 border border-rose-500/50 p-3 text-xs text-rose-200 space-y-1">
-            <div className="font-bold text-rose-300">
-              CIRCUIT BREAKER ACTIVE &mdash; ALL BUY ORDERS BLOCKED GLOBALLY
-            </div>
-            <p>
-              Hard bank IDR cash is{' '}
-              <strong className="tabular-nums">{formatIdr(solvency.runway_deficit_idr)}</strong> (
-              {formatUsd(solvency.runway_deficit_usd)}) below the Bucket 1 Firewall. Run the agent to
-              stage a MARKET Emergency Runway Recall.
+        {!solvency ? (
+          <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5 text-xs text-slate-300 space-y-1.5">
+            <div className="font-bold text-white">Start Your Isolated Treasury Workspace</div>
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              Enter your UMKM cashflow below and add any existing Pluang holdings, upload a CSV
+              export, or pick a <strong>Sample Business</strong> from the top bar to preview the
+              6-tool autonomous agent.
             </p>
           </div>
-        )}
-
-        {solvency?.natural_hedge_detected && (
-          <div className="rounded-xl bg-emerald-950/60 border border-emerald-500/40 p-2.5 text-[11px] text-emerald-200 space-y-0.5">
-            <div className="font-bold text-emerald-300">
-              NATURAL FX EXPORT HEDGE ACTIVE
-            </div>
-            {solvency.natural_hedge_notes.map((n, idx) => (
-              <div key={idx}>{n}</div>
-            ))}
-          </div>
-        )}
-
-        {/* Segmented Waterfall Bar */}
-        <div className="space-y-1.5">
-          <div className="flex justify-between text-[11px] text-slate-400 tabular-nums">
-            <span>Hard Bank Cash: {formatIdr(solvency?.liquid_cash_idr ?? 0)}</span>
-            <span>FX Ref: {formatIdr(solvency?.usd_idr_rate ?? 18400)} / USD</span>
-          </div>
-          {solvency && solvency.adjusted_ar_inflow_idr > 0 && (
-            <div className="flex justify-between text-[11px] text-cyan-300 tabular-nums">
-              <span>
-                Projected 30d Liquidity (+Haircut AR):{' '}
-                <strong>{formatIdr(solvency.projected_30d_liquidity_idr, true)}</strong>
-              </span>
-              <span>Confidence {(solvency.liquidity_confidence_score * 100).toFixed(0)}%</span>
-            </div>
-          )}
-          <div className="h-4 w-full rounded-full bg-slate-950 border border-slate-800 overflow-hidden flex">
-            <div
-              style={{ width: `${b1Pct}%` }}
-              className="bg-emerald-500 transition-all"
-              title="Bucket 1: Operational Runway IDR Firewall (0% Market Exposure)"
-            />
-            {deficitPct > 0 && (
-              <div
-                style={{ width: `${deficitPct}%` }}
-                className="bg-rose-500/80 transition-all"
-                title="Bucket 1 Runway Deficit"
-              />
+        ) : (
+          <>
+            {solvency.runway_breach && (
+              <div className="rounded-xl bg-rose-950/70 border border-rose-500/50 p-3 text-xs text-rose-200 space-y-1">
+                <div className="font-bold text-rose-300">
+                  CIRCUIT BREAKER ACTIVE &mdash; ALL BUY ORDERS BLOCKED GLOBALLY
+                </div>
+                <p>
+                  Hard bank IDR cash is{' '}
+                  <strong className="tabular-nums">{formatIdr(solvency.runway_deficit_idr)}</strong>{' '}
+                  ({formatUsd(solvency.runway_deficit_usd)}) below the Bucket 1 Firewall. Run the
+                  agent to stage a MARKET Emergency Runway Recall.
+                </p>
+              </div>
             )}
-            <div
-              style={{ width: `${b2Pct}%` }}
-              className="bg-cyan-500 transition-all"
-              title="Bucket 2: Global Sovereign Cash Sweep (SGOV / STIP)"
-            />
-            <div
-              style={{ width: `${b3Pct}%` }}
-              className="bg-amber-400 transition-all"
-              title="Bucket 3: True Excess Global Macro-Swing Surplus"
-            />
-          </div>
-        </div>
 
-        {/* 3 Bucket Metric Rows */}
-        {solvency && (
-          <div className="space-y-2 text-xs">
-            <div className="p-2.5 rounded-xl bg-slate-950/90 border border-slate-800/90 flex items-center justify-between">
-              <div>
-                <div className="flex items-center gap-1.5 font-semibold text-emerald-300">
-                  <Lock className="h-3.5 w-3.5" />
-                  Bucket 1 &bull; IDR Runway Firewall (0% Risk)
-                </div>
-                <div className="text-[11px] text-slate-400">
-                  {solvency.target_runway_months}x Burn + 30d Payables + 1.5&sigma;
-                  {solvency.min_bank_covenant_idr > 0 ? ' + Bank Covenant' : ''}
-                </div>
+            {solvency.natural_hedge_detected && (
+              <div className="rounded-xl bg-emerald-950/60 border border-emerald-500/40 p-2.5 text-[11px] text-emerald-200 space-y-0.5">
+                <div className="font-bold text-emerald-300">NATURAL FX EXPORT HEDGE ACTIVE</div>
+                {solvency.natural_hedge_notes.map((n, idx) => (
+                  <div key={idx}>{n}</div>
+                ))}
               </div>
-              <div className="text-right tabular-nums">
-                <div className="font-bold text-slate-100">
-                  {formatIdr(solvency.bucket_1_floor_idr, true)}
+            )}
+
+            {/* Segmented Waterfall Bar */}
+            <div className="space-y-1.5">
+              <div className="flex justify-between text-[11px] text-slate-400 tabular-nums">
+                <span>Hard Bank Cash: {formatIdr(solvency.liquid_cash_idr)}</span>
+                <span>FX Ref: {formatIdr(solvency.usd_idr_rate)} / USD</span>
+              </div>
+              {solvency.adjusted_ar_inflow_idr > 0 && (
+                <div className="flex justify-between text-[11px] text-cyan-300 tabular-nums">
+                  <span>
+                    Projected 30d Liquidity (+Haircut AR):{' '}
+                    <strong>{formatIdr(solvency.projected_30d_liquidity_idr, true)}</strong>
+                  </span>
+                  <span>Confidence {(solvency.liquidity_confidence_score * 100).toFixed(0)}%</span>
                 </div>
-                <div className="text-[11px] text-slate-400">
-                  {formatIdr(solvency.bucket_1_floor_idr)}
-                </div>
+              )}
+              <div className="h-4 w-full rounded-full bg-slate-950 border border-slate-800 overflow-hidden flex">
+                <div
+                  style={{ width: `${b1Pct}%` }}
+                  className="bg-emerald-500 transition-all"
+                  title="Bucket 1: Operational Runway IDR Firewall (0% Market Exposure)"
+                />
+                {deficitPct > 0 && (
+                  <div
+                    style={{ width: `${deficitPct}%` }}
+                    className="bg-rose-500/80 transition-all"
+                    title="Bucket 1 Runway Deficit"
+                  />
+                )}
+                <div
+                  style={{ width: `${b2Pct}%` }}
+                  className="bg-cyan-500 transition-all"
+                  title="Bucket 2: Global Sovereign Cash Sweep (SGOV / STIP)"
+                />
+                <div
+                  style={{ width: `${b3Pct}%` }}
+                  className="bg-amber-400 transition-all"
+                  title="Bucket 3: True Excess Global Macro-Swing Surplus"
+                />
               </div>
             </div>
 
-            <div className="p-2.5 rounded-xl bg-slate-950/90 border border-slate-800/90 flex items-center justify-between">
-              <div>
-                <div className="font-semibold text-cyan-300">
-                  Bucket 2 &bull; Sovereign Cash Sweep
-                </div>
-                <div className="text-[11px] text-slate-400">
-                  30&ndash;90d Reserve (SGOV / STIP &bull; No Stop-Loss)
-                </div>
-              </div>
-              <div className="text-right tabular-nums">
-                <div className="font-bold text-slate-100">
-                  {formatIdr(solvency.bucket_2_target_idr, true)}
-                </div>
-                <div className="text-[11px] text-slate-400">
-                  {formatUsd(solvency.bucket_2_target_usd)}
-                </div>
-              </div>
-            </div>
-
-            <div className="p-2.5 rounded-xl bg-slate-950/90 border border-slate-800/90 space-y-1.5">
-              <div className="flex items-center justify-between">
+            {/* 3 Bucket Metric Rows */}
+            <div className="space-y-2 text-xs">
+              <div className="p-2.5 rounded-xl bg-slate-950/90 border border-slate-800/90 flex items-center justify-between">
                 <div>
-                  <div className="font-semibold text-amber-300">
-                    Bucket 3 &bull; Global Macro-Swing Surplus
+                  <div className="flex items-center gap-1.5 font-semibold text-emerald-300">
+                    <Lock className="h-3.5 w-3.5" />
+                    Bucket 1 &bull; IDR Runway Firewall (0% Risk)
                   </div>
                   <div className="text-[11px] text-slate-400">
-                    New IDR Surplus: <strong>{formatIdr(solvency.bucket_3_new_idr_surplus, true)}</strong>{' '}
-                    &bull; Total B3 Pool: <strong>{formatUsd(solvency.bucket_3_total_usd_pool)}</strong>
+                    {solvency.target_runway_months}x Burn + 30d Payables + 1.5&sigma;
+                    {solvency.min_bank_covenant_idr > 0 ? ' + Bank Covenant' : ''}
                   </div>
                 </div>
                 <div className="text-right tabular-nums">
                   <div className="font-bold text-slate-100">
-                    {formatUsd(solvency.bucket_3_total_usd_pool)}
+                    {formatIdr(solvency.bucket_1_floor_idr, true)}
                   </div>
                   <div className="text-[11px] text-slate-400">
-                    FX Mult: <strong>{solvency.fx_vulnerability_multiplier.toFixed(2)}x</strong>
+                    {formatIdr(solvency.bucket_1_floor_idr)}
                   </div>
                 </div>
               </div>
 
-              <div
-                className="flex items-center justify-between text-[11px] pt-1 border-t border-slate-800/80 text-slate-300"
-                title={solvency.crypto_cap_formula_note}
-              >
-                <span className="inline-flex items-center gap-1 text-slate-400">
-                  <Info className="h-3 w-3 text-amber-400" />
-                  Crypto Cap (Max {solvency.max_crypto_pct_bucket3.toFixed(0)}% of Total B3 Pool):
-                </span>
-                <span className="font-bold text-amber-300 tabular-nums">
-                  {formatUsd(solvency.crypto_cap_usd)}
+              <div className="p-2.5 rounded-xl bg-slate-950/90 border border-slate-800/90 flex items-center justify-between">
+                <div>
+                  <div className="font-semibold text-cyan-300">
+                    Bucket 2 &bull; Sovereign Cash Sweep
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    30&ndash;90d Reserve (SGOV / STIP &bull; No Stop-Loss)
+                  </div>
+                </div>
+                <div className="text-right tabular-nums">
+                  <div className="font-bold text-slate-100">
+                    {formatIdr(solvency.bucket_2_target_idr, true)}
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    {formatUsd(solvency.bucket_2_target_usd)}
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-slate-950/90 border border-slate-800/90 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="font-semibold text-amber-300">
+                      Bucket 3 &bull; Global Macro-Swing Surplus
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      New IDR Surplus:{' '}
+                      <strong>{formatIdr(solvency.bucket_3_new_idr_surplus, true)}</strong> &bull;
+                      Total B3 Pool: <strong>{formatUsd(solvency.bucket_3_total_usd_pool)}</strong>
+                    </div>
+                  </div>
+                  <div className="text-right tabular-nums">
+                    <div className="font-bold text-slate-100">
+                      {formatUsd(solvency.bucket_3_total_usd_pool)}
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      FX Mult: <strong>{solvency.fx_vulnerability_multiplier.toFixed(2)}x</strong>
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  className="flex items-center justify-between text-[11px] pt-1 border-t border-slate-800/80 text-slate-300"
+                  title={solvency.crypto_cap_formula_note}
+                >
+                  <span className="inline-flex items-center gap-1 text-slate-400">
+                    <Info className="h-3 w-3 text-amber-400" />
+                    Crypto Cap (Max {solvency.max_crypto_pct_bucket3.toFixed(0)}% of Total B3 Pool):
+                  </span>
+                  <span className="font-bold text-amber-300 tabular-nums">
+                    {formatUsd(solvency.crypto_cap_usd)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="pt-1 flex items-center justify-between text-xs text-slate-300 border-t border-slate-800 tabular-nums">
+                <span>Total Deployable Pool (IDR Surplus + Portfolio):</span>
+                <span className="font-bold text-white">
+                  {formatUsd(solvency.total_deployable_usd)}
                 </span>
               </div>
             </div>
-
-            <div className="pt-1 flex items-center justify-between text-xs text-slate-300 border-t border-slate-800 tabular-nums">
-              <span>Total Deployable Pool (IDR Surplus + Portfolio):</span>
-              <span className="font-bold text-white">
-                {formatUsd(solvency.total_deployable_usd)}
-              </span>
-            </div>
-          </div>
+          </>
         )}
       </section>
 
@@ -367,7 +426,9 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
               <h2 className="text-sm font-bold uppercase tracking-wider text-slate-200">
                 UMKM Balance Sheet Inputs
               </h2>
-              <p className="text-[11px] text-slate-400 truncate">{draft.business_name}</p>
+              <p className="text-[11px] text-slate-400 truncate">
+                {draft.business_name || 'Blank UMKM Workspace'}
+              </p>
             </div>
             <div className="flex items-center gap-1.5">
               <a
@@ -399,6 +460,18 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
                 <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-400" />
                 Upload CSV
               </button>
+
+              {profile && (
+                <button
+                  type="button"
+                  onClick={() => void onResetWorkspace()}
+                  disabled={isSaving}
+                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-950 hover:bg-rose-950/60 text-slate-400 hover:text-rose-300 border border-slate-800 cursor-pointer"
+                  title="Clear workspace back to empty inputs"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
           </div>
 
@@ -446,9 +519,10 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
                   type="number"
                   step="1"
                   min="0"
-                  value={draft.liquid_cash_idr}
+                  placeholder="e.g. 150000000"
+                  value={isBlankForm && draft.liquid_cash_idr === 0 ? '' : draft.liquid_cash_idr}
                   onChange={(e) => handleField('liquid_cash_idr', e.target.value)}
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-100 tabular-nums"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-100 placeholder-slate-600 tabular-nums"
                 />
               </div>
               <div>
@@ -456,10 +530,11 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
                 <input
                   type="number"
                   step="1"
-                  min="100000"
-                  value={draft.monthly_opex_idr}
+                  min="0"
+                  placeholder="e.g. 45000000"
+                  value={isBlankForm && draft.monthly_opex_idr === 0 ? '' : draft.monthly_opex_idr}
                   onChange={(e) => handleField('monthly_opex_idr', e.target.value)}
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-100 tabular-nums"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-100 placeholder-slate-600 tabular-nums"
                 />
               </div>
               <div>
@@ -470,9 +545,10 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
                   type="number"
                   step="1"
                   min="0"
-                  value={draft.payables_30d_idr}
+                  placeholder="e.g. 20000000"
+                  value={isBlankForm && draft.payables_30d_idr === 0 ? '' : draft.payables_30d_idr}
                   onChange={(e) => handleField('payables_30d_idr', e.target.value)}
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-100 tabular-nums"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-100 placeholder-slate-600 tabular-nums"
                 />
               </div>
               <div>
@@ -483,9 +559,10 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
                   type="number"
                   step="1"
                   min="0"
-                  value={draft.revenue_stddev_idr}
+                  placeholder="e.g. 10000000"
+                  value={isBlankForm && draft.revenue_stddev_idr === 0 ? '' : draft.revenue_stddev_idr}
                   onChange={(e) => handleField('revenue_stddev_idr', e.target.value)}
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-100 tabular-nums"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-100 placeholder-slate-600 tabular-nums"
                 />
               </div>
             </div>
@@ -776,6 +853,21 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
               />
             </div>
 
+            {validationError && (
+              <div className="rounded-lg bg-rose-950/70 border border-rose-500/50 px-2.5 py-1.5 text-[11px] text-rose-200">
+                {validationError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={isSaving}
+              className="w-full inline-flex items-center justify-center gap-1.5 py-2 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 transition-colors cursor-pointer"
+            >
+              <Save className="h-3.5 w-3.5" />
+              {isSaving ? 'Recalculating Waterfall...' : 'Update Solvency Waterfall'}
+            </button>
+
             <button
               type="submit"
               disabled={isSaving}
@@ -788,84 +880,13 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
         </section>
       )}
 
-      {/* 3. Treasury Hedge Holdings Table */}
-      <section className="rounded-2xl bg-slate-900 border border-slate-800 p-4 space-y-3">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <TrendingUp className="h-4 w-4 text-cyan-400" />
-            <h2 className="text-sm font-bold uppercase tracking-wider text-slate-200">
-              Global Sovereign &amp; FX Holdings
-            </h2>
-          </div>
-          {valuation && (
-            <span className="text-xs font-semibold text-slate-300 tabular-nums">
-              Broker Cash: {formatUsd(valuation.cash_usd)}
-            </span>
-          )}
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left">
-            <thead>
-              <tr className="border-b border-slate-800 text-[11px] text-slate-400">
-                <th className="py-1.5">Asset</th>
-                <th className="py-1.5 text-right">Units / Price</th>
-                <th className="py-1.5 text-right">Value (USD / IDR)</th>
-                <th className="py-1.5 text-right">Wt / PnL</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/70 tabular-nums">
-              {valuation?.positions.map((pos) => (
-                <tr key={pos.ticker}>
-                  <td className="py-2 pr-2">
-                    <div className="font-bold text-slate-100">{pos.ticker}</div>
-                    <span
-                      className={`inline-block text-[10px] px-1.5 py-0.2 rounded border ${
-                        pos.stale
-                          ? 'bg-amber-950/60 text-amber-300 border-amber-700/60'
-                          : 'bg-slate-800 text-slate-300 border-slate-700'
-                      }`}
-                    >
-                      {pos.stale ? 'STALE' : pos.price_source.toUpperCase()}
-                    </span>
-                  </td>
-                  <td className="py-2 px-1 text-right">
-                    <div className="text-slate-200">
-                      {pos.units.toFixed(pos.units < 1 ? 5 : 2)}
-                    </div>
-                    <div className="text-[11px] text-slate-400">{formatUsd(pos.price)}</div>
-                  </td>
-                  <td className="py-2 px-1 text-right">
-                    <div className="font-semibold text-slate-100">
-                      {formatUsd(pos.market_value)}
-                    </div>
-                    <div className="text-[11px] text-slate-400">
-                      {formatIdr(pos.market_value_idr, true)}
-                    </div>
-                  </td>
-                  <td className="py-2 pl-1 text-right">
-                    <div className="text-slate-200">{formatPct(pos.weight_pct, 1)}</div>
-                    <div
-                      className={`text-[11px] font-medium ${
-                        pos.unrealized_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                      }`}
-                    >
-                      {formatPct(pos.unrealized_pnl_pct, 1, true)}
-                    </div>
-                  </td>
-                </tr>
-              ))}
-              {(!valuation || valuation.positions.length === 0) && (
-                <tr>
-                  <td colSpan={4} className="py-4 text-center text-slate-500">
-                    No active securities held.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </section>
+      {/* 3. Pluang Cash & Spot Holdings Editor */}
+        <PortfolioEditorSection
+          valuation={valuation}
+          catalog={catalog}
+          onSavePortfolio={onSavePortfolio}
+          isSaving={isSaving}
+        />
 
       {/* 4. Macro Feed Provenance & Degradation Transparency */}
       {macro && (

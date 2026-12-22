@@ -413,3 +413,30 @@ export interface AuditLogEntry {
   summary: string;
   metadata: Record<string, unknown>;
 }
+
+export interface PluangCatalogAsset {
+  symbol: string;
+  name: string;
+  asset_class: 'US_EQUITY' | 'IDX_EQUITY' | 'CRYPTO' | 'DIGITAL_GOLD' | 'MUTUAL_FUND';
+  native_currency: 'IDR' | 'USD';
+  macro_bucket: string;
+  supports_bracket: boolean;
+  default_atr_pct: number;
+  fallback_price_usd?: number | null;
+}
+
+export interface HoldingInputItem {
+  ticker: string;
+  asset_class: string;
+  input_mode: 'VALUE' | 'UNITS';
+  value_amount?: number;
+  value_currency?: 'IDR' | 'USD';
+  units?: number;
+  avg_cost_usd?: number;
+}
+
+export interface PortfolioUpdatePayload {
+  cash_usd: number;
+  cash_idr?: number;
+  holdings: HoldingInputItem[];
+}

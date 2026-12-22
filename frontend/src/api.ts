@@ -51,6 +51,8 @@ import type {
   SolvencyAssessment,
   UMKMProfile,
   Valuation,
+  PluangCatalogAsset,
+  PortfolioUpdatePayload
 } from './types';
 
 export const api = {
@@ -68,14 +70,16 @@ export const api = {
 
   getPortfolio: () =>
     requestJson<{
+      initialized?: boolean;
       valuation: Valuation;
-      solvency: SolvencyAssessment;
+      solvency: SolvencyAssessment | null;
     }>('/api/portfolio'),
 
   getProfile: () =>
     requestJson<{
-      profile: UMKMProfile;
-      solvency: SolvencyAssessment;
+      initialized?: boolean;
+      profile: UMKMProfile | null;
+      solvency: SolvencyAssessment | null;
     }>('/api/umkm/profile'),
 
   updateProfile: (profile: UMKMProfile) =>
@@ -85,6 +89,43 @@ export const api = {
     }>('/api/umkm/profile', {
       method: 'PUT',
       body: JSON.stringify(profile),
+    }),
+
+  getPluangCatalog: (q = '', assetClass?: string) => {
+    const params = new URLSearchParams();
+    if (q.trim()) params.set('q', q.trim());
+    if (assetClass) params.set('asset_class', assetClass);
+    const qs = params.toString();
+    return requestJson<{ assets: PluangCatalogAsset[] }>(
+      `/api/catalog/pluang${qs ? `?${qs}` : ''}`
+    );
+  },
+
+  getCatalogQuote: (ticker: string, assetClass = 'US_EQUITY') =>
+    requestJson<{
+      ticker: string;
+      asset_class: string;
+      price_usd: number | null;
+      price_idr: number | null;
+      usdidr: number;
+      source: string;
+    }>(
+      `/api/catalog/quote?ticker=${encodeURIComponent(ticker)}&asset_class=${encodeURIComponent(assetClass)}`
+    ),
+
+  updatePortfolio: (payload: PortfolioUpdatePayload) =>
+    requestJson<{
+      initialized?: boolean;
+      valuation: Valuation;
+      solvency: SolvencyAssessment | null;
+    }>('/api/portfolio', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  resetWorkspace: () =>
+    requestJson<{ status: string; initialized: boolean }>('/api/workspace/reset', {
+      method: 'POST',
     }),
 
   getCsvTemplateUrl: (mode: 'simple' | 'advanced' = 'simple') =>

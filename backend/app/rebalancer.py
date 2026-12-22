@@ -110,8 +110,11 @@ class RebalanceOutcome:
     notes: list[str]
 
 
-def _build_ticker_to_bucket(registry: dict[str, dict[str, Any]]) -> dict[str, Bucket]:
-    """Map every registered ticker uniquely to its primary owning Bucket."""
+def _build_ticker_to_bucket(
+    registry: dict[str, dict[str, Any]],
+    positions: Optional[dict[str, PositionValuation]] = None,
+) -> dict[str, Bucket]:
+    """Map registered, catalog, and custom Pluang spot tickers uniquely to their owning Bucket."""
     mapping: dict[str, Bucket] = {}
     for bucket, spec in TRANSLATION_TABLE.items():
         prim = spec["primary"].upper()
@@ -125,6 +128,43 @@ def _build_ticker_to_bucket(registry: dict[str, dict[str, Any]]) -> dict[str, Bu
             t = item.strip().upper()
             if t and t in registry and t not in mapping:
                 mapping[t] = bucket
+
+    macro_to_bucket: dict[str, Bucket] = {
+        "CASH_SWEEP": Bucket.HEDGE,
+        "INFLATION_HEDGE": Bucket.TIPS,
+        "SAFE_HAVEN": Bucket.GOLD,
+        "FX_HEDGE": Bucket.USD_HEDGE,
+        "EX_US_BONDS": Bucket.EX_US_BONDS,
+        "GROWTH": Bucket.RISK_ON,
+        "DOMESTIC_EQUITY": Bucket.RISK_ON,
+        "CRYPTO": Bucket.CRYPTO,
+    }
+    try:
+        from app.pluang_catalog import load_pluang_catalog
+
+        for asset in load_pluang_catalog():
+            sym = asset.symbol.upper()
+            if sym not in mapping:
+                b = macro_to_bucket.get(asset.macro_bucket.upper())
+                if b is not None:
+                    mapping[sym] = b
+    except Exception:
+        pass
+
+    if positions:
+        for tk, pos in positions.items():
+            tu = tk.upper()
+            if tu in mapping:
+                continue
+            ac = pos.asset_class
+            if ac == AssetClass.CRYPTO:
+                mapping[tu] = Bucket.USD_HEDGE if tu in ("USDT", "USDC") else Bucket.CRYPTO
+            elif ac == AssetClass.DIGITAL_GOLD:
+                mapping[tu] = Bucket.GOLD
+            elif ac == AssetClass.MUTUAL_FUND:
+                mapping[tu] = Bucket.HEDGE
+            elif ac in (AssetClass.IDX_EQUITY, AssetClass.US_EQUITY):
+                mapping[tu] = Bucket.RISK_ON
     return mapping
 
 
@@ -132,6 +172,7 @@ def _candidates_for_bucket(
     bucket: Bucket,
     registry: dict[str, dict[str, Any]],
     ticker_to_bucket: dict[str, Bucket],
+    owned_tickers: Optional[set[str]] = None,
 ) -> list[str]:
     spec = TRANSLATION_TABLE[bucket]
     out: list[str] = []
@@ -139,6 +180,11 @@ def _candidates_for_bucket(
         t = raw.strip().upper()
         if t and t in registry and ticker_to_bucket.get(t) == bucket and t not in out:
             out.append(t)
+    if owned_tickers:
+        for t in sorted(owned_tickers):
+            tu = t.upper()
+            if ticker_to_bucket.get(tu) == bucket and tu not in out:
+                out.append(tu)
     return out
 
 
@@ -446,6 +492,8 @@ def generate_rebalance_outcome(
     """
     Execute the complete deterministic 4-phase rebalancing & solvency waterfall.
     """
+    eff_recheck_days = recheck_days if recheck_days is not None else getattr(profile, "recheck_days", 7)
+    spot_pol = compute_spot_policy(eff_recheck_days)
     prof = (
         broker_profile
         if isinstance(broker_profile, BrokerProfile)
@@ -455,14 +503,11 @@ def generate_rebalance_outcome(
             else get_runtime_settings().broker_fee_profile
         )
     )
-    eff_recheck_days = recheck_days if recheck_days is not None else getattr(profile, "recheck_days", 7)
-    spot_pol = compute_spot_policy(eff_recheck_days)
-
     fx = solvency.usd_idr_rate or valuation.usdidr or DEFAULT_FALLBACK_USDIDR
-    ticker_to_bucket = _build_ticker_to_bucket(registry)
     positions_by_ticker: dict[str, PositionValuation] = {
         pos.ticker.upper(): pos for pos in valuation.positions if pos.units > EPS
     }
+    ticker_to_bucket = _build_ticker_to_bucket(registry, positions_by_ticker)
     initial_holdings_usd = {t: pos.market_value for t, pos in positions_by_ticker.items()}
     before_state = _snapshot_state(
         profile=profile,
@@ -492,7 +537,7 @@ def generate_rebalance_outcome(
 
         ranked_positions: list[tuple[float, int, str, PositionValuation]] = []
         for ticker, pos in positions_by_ticker.items():
-            mid_px = prices.get(ticker)
+            mid_px = prices.get(ticker) or pos.price
             if not mid_px or mid_px <= 0:
                 continue
             ac = pos.asset_class or AssetClass(registry.get(ticker, {}).get("asset_class", "US_EQUITY"))
@@ -511,7 +556,7 @@ def generate_rebalance_outcome(
             else:
                 alt_label = TRANSLATION_TABLE[b]["id_ticket_alt"] if b else "-"
             ac = pos.asset_class or AssetClass(registry.get(ticker, {}).get("asset_class", "US_EQUITY"))
-            mid_px = prices[ticker]
+            mid_px = float(prices.get(ticker) or pos.price or 0.0)
 
             if remaining_usd_needed <= EPS:
                 hold_instructions.append(
@@ -539,6 +584,10 @@ def generate_rebalance_outcome(
 
             if full_sell.net_value <= remaining_usd_needed or (full_sell.net_value - remaining_usd_needed) < DUST_USD:
                 units_to_sell = pos.units
+            elif ac == AssetClass.IDX_EQUITY and pos.units >= 100.0:
+                lots_needed = math.ceil((remaining_usd_needed / net_per_unit) / 100.0)
+                lot_units = float(max(1, lots_needed) * 100)
+                units_to_sell = pos.units if (lot_units >= pos.units or (pos.units - lot_units) < 100.0) else lot_units
             else:
                 precision = UNIT_PRECISION.get(ac, 6)
                 raw_units = remaining_usd_needed / net_per_unit
@@ -588,13 +637,6 @@ def generate_rebalance_outcome(
             + sum(i.net_value for i in sell_instructions)
             - max(0.0, recalled_to_idr_usd - broker_cash_swept_usd),
         )
-        usd_sells_recalled = sum(
-            i.net_value for i in sell_instructions if i.pluang_ticker.upper() != "RDPU"
-        )
-        recall_fx_fee = round(
-            min(recalled_to_idr_usd, broker_cash_swept_usd + usd_sells_recalled) * get_fx_conversion_fee_pct(prof),
-            4,
-        )
 
         fee_summary = _summarize_fees(
             sell_instructions,
@@ -605,7 +647,6 @@ def generate_rebalance_outcome(
             ev_badge_text="EMERGENCY RECALL • Solvency Override Active",
             broker_profile=prof,
             min_ev_mult=spot_pol.ev_friction_multiplier,
-            fx_conversion_fee_usd=recall_fx_fee,
         )
         after_state = _snapshot_state(
             profile=profile,
@@ -627,7 +668,7 @@ def generate_rebalance_outcome(
         )
 
     # ======================================================================= #
-    # PHASE 1: OVERWEIGHT SELLS + PRIMARY -> ALT TICKER CASCADE + CRYPTO CAP
+    # PHASE 1: OVERWEIGHT SELLS + PRIMARY -> ALT/OWNED CASCADE + CRYPTO CAP
     # ======================================================================= #
     deployable_usd = solvency.total_deployable_usd
     band_usd = max(spot_pol.no_trade_band_pct * deployable_usd, MIN_TRADE_USD)
@@ -642,6 +683,7 @@ def generate_rebalance_outcome(
             unmapped_tickers.append(ticker)
 
     remaining_units_by_ticker: dict[str, float] = {t: pos.units for t, pos in positions_by_ticker.items()}
+    owned_ticker_set = set(positions_by_ticker.keys())
     desired_buys: list[tuple[Bucket, float, float]] = []
     pending_holds: list[TradeInstruction] = []
 
@@ -651,6 +693,7 @@ def generate_rebalance_outcome(
         curr_val = current_bucket_values[bucket]
         diff = target_val - curr_val
 
+        # Skip inactive sleeves (0% target and $0 held) so output has zero empty clutter rows
         if target_pct <= EPS and curr_val <= EPS:
             continue
 
@@ -658,7 +701,7 @@ def generate_rebalance_outcome(
         alt_display = TRANSLATION_TABLE[bucket]["id_ticket_alt"]
 
         if abs(diff) < band_usd:
-            # Emit HOLD rows strictly for owned holdings (zero 0-unit ghost cards)
+            # Emit HOLD only for actually owned holdings in this sleeve (zero 0-unit ghost rows)
             for owned_tk, pos in positions_by_ticker.items():
                 if ticker_to_bucket.get(owned_tk) == bucket and remaining_units_by_ticker.get(owned_tk, 0.0) > EPS:
                     rem_u = remaining_units_by_ticker[owned_tk]
@@ -688,24 +731,38 @@ def generate_rebalance_outcome(
             desired_buys.append((bucket, diff, target_pct))
         else:
             sell_needed_usd = abs(diff)
-            candidates = _candidates_for_bucket(bucket, registry, ticker_to_bucket)
+            candidates = _candidates_for_bucket(
+                bucket, registry, ticker_to_bucket, owned_tickers=owned_ticker_set
+            )
             sold_any = False
 
             for idx, cand in enumerate(candidates):
                 if sell_needed_usd <= EPS:
                     break
                 avail_units = remaining_units_by_ticker.get(cand, 0.0)
-                mid_px = prices.get(cand)
+                pos_c = positions_by_ticker.get(cand)
+                mid_px = prices.get(cand) or (pos_c.price if pos_c else None)
                 if avail_units <= EPS or not mid_px or mid_px <= 0:
                     continue
 
-                ac = AssetClass(registry.get(cand, {}).get("asset_class", "US_EQUITY"))
+                ac = (pos_c.asset_class if pos_c and pos_c.asset_class else None) or AssetClass(
+                    registry.get(cand, {}).get("asset_class", "US_EQUITY")
+                )
                 full_test = calculate_net_execution("SELL", ac, mid_px, units=avail_units, broker_profile=prof)
                 max_gross = full_test.gross_value
 
                 if sell_needed_usd >= max_gross or (max_gross - sell_needed_usd) < DUST_USD:
                     units_to_sell = avail_units
                     action_detail = "full position (dust-guarded)"
+                elif ac == AssetClass.IDX_EQUITY and avail_units >= 100.0:
+                    raw_lots = round(sell_needed_usd / (full_test.exec_price * 100.0))
+                    lot_units = float(max(1, raw_lots) * 100)
+                    if lot_units >= avail_units or (avail_units - lot_units) < 100.0:
+                        units_to_sell = avail_units
+                        action_detail = "full IDX lot position"
+                    else:
+                        units_to_sell = lot_units
+                        action_detail = f"to hit {target_pct:.1f}% sleeve target (100-sh lots)"
                 else:
                     precision = UNIT_PRECISION.get(ac, 6)
                     units_to_sell = min(avail_units, round(sell_needed_usd / full_test.exec_price, precision))
@@ -766,27 +823,37 @@ def generate_rebalance_outcome(
                                 registry=registry,
                                 mid_price=px_u,
                                 pluang_alt=alt_display,
-                                note=f"No tradable price/balance available to trim {bucket.value}.",
+                                note=f"No tradable price/balance available to trim {owned_tk} in {bucket.value}.",
                                 recheck_days=spot_pol.recheck_days,
                                 broker_profile=prof,
                             )
                         )
 
-    # Enforce strict Crypto Sleeve Cap (scaled by recheck_days horizon)
-    effective_crypto_cap_usd = round(allocation_plan.crypto_cap_usd * spot_pol.crypto_cap_scale, 2)
+    # Enforce strict Crypto Sleeve Cap across ALL owned spot crypto holdings (excluding stablecoins & PAXG)
     crypto_tickers = [
-        t for t, rem_u in remaining_units_by_ticker.items()
-        if rem_u > EPS and registry.get(t, {}).get("asset_class") == AssetClass.CRYPTO.value and t != "USDT"
+        t
+        for t, rem_u in remaining_units_by_ticker.items()
+        if rem_u > EPS
+        and t not in ("USDT", "USDC", "PAXG")
+        and (
+            (positions_by_ticker.get(t) and positions_by_ticker[t].asset_class == AssetClass.CRYPTO)
+            or registry.get(t, {}).get("asset_class") == AssetClass.CRYPTO.value
+        )
     ]
-    remaining_crypto_usd = sum(remaining_units_by_ticker[t] * prices.get(t, 0.0) for t in crypto_tickers)
-    crypto_over_threshold = 0.01 if effective_crypto_cap_usd <= EPS else MIN_TRADE_USD
-    if remaining_crypto_usd > effective_crypto_cap_usd + crypto_over_threshold:
-        excess_crypto_usd = remaining_crypto_usd - effective_crypto_cap_usd
+    remaining_crypto_usd = sum(
+        remaining_units_by_ticker[t]
+        * (prices.get(t) or (positions_by_ticker[t].price if t in positions_by_ticker else 0.0) or 0.0)
+        for t in crypto_tickers
+    )
+    crypto_over_threshold = 0.01 if allocation_plan.crypto_cap_usd <= EPS else MIN_TRADE_USD
+    if remaining_crypto_usd > allocation_plan.crypto_cap_usd + crypto_over_threshold:
+        excess_crypto_usd = remaining_crypto_usd - allocation_plan.crypto_cap_usd
         for ct in crypto_tickers:
             if excess_crypto_usd <= EPS:
                 break
             avail_u = remaining_units_by_ticker[ct]
-            mid_px = prices.get(ct, 0.0)
+            pos_ct = positions_by_ticker.get(ct)
+            mid_px = prices.get(ct) or (pos_ct.price if pos_ct else 0.0) or 0.0
             if avail_u <= EPS or mid_px <= 0:
                 continue
             full_test = calculate_net_execution("SELL", AssetClass.CRYPTO, mid_px, units=avail_u, broker_profile=prof)
@@ -825,7 +892,7 @@ def generate_rebalance_outcome(
                         pct_of_position=(combined_units / orig_units * 100.0) if orig_units > 0 else 100.0,
                         pluang_alt=existing.pluang_alt,
                         tax_regime_note=comb_res.tax_regime_note,
-                        note=f"{existing.note} + enforced Bucket 3 crypto cap (${effective_crypto_cap_usd:,.2f})",
+                        note=f"{existing.note} + enforced Bucket 3 crypto cap (${allocation_plan.crypto_cap_usd:,.2f})",
                         recheck_days=spot_pol.recheck_days,
                         broker_profile=prof,
                     )
@@ -854,7 +921,7 @@ def generate_rebalance_outcome(
                         pct_of_position=(u_sell / orig_units * 100.0) if orig_units > 0 else 100.0,
                         pluang_alt=TRANSLATION_TABLE[Bucket.CRYPTO]["id_ticket_alt"],
                         tax_regime_note=exec_res.tax_regime_note,
-                        note=f"Trimming crypto exposure to Bucket 3 cap (${effective_crypto_cap_usd:,.2f})",
+                        note=f"Trimming crypto exposure to Bucket 3 cap (${allocation_plan.crypto_cap_usd:,.2f})",
                         recheck_days=spot_pol.recheck_days,
                         broker_profile=prof,
                     )
@@ -872,14 +939,18 @@ def generate_rebalance_outcome(
     valid_buys: list[tuple[Bucket, float, float]] = []
     for bucket, raw_buy_usd, target_pct in desired_buys:
         prim = TRANSLATION_TABLE[bucket]["primary"].upper()
+        # Hard Non-IDR Rule: NEVER generate BUY orders for legacy domestic assets (e.g. RDPU)
         if registry.get(prim, {}).get("legacy_liquidation_only", False):
             notes.append(f"Blocked BUY on legacy domestic asset {prim} (Bucket 2/3 strictly non-IDR).")
             continue
+        # Clamp crypto buy strictly to remaining crypto_cap_usd headroom
         if bucket == Bucket.CRYPTO or registry.get(prim, {}).get("asset_class") == AssetClass.CRYPTO.value:
             curr_crypto_rem = sum(
-                remaining_units_by_ticker.get(t, 0.0) * prices.get(t, 0.0) for t in crypto_tickers
+                remaining_units_by_ticker.get(t, 0.0)
+                * (prices.get(t) or (positions_by_ticker[t].price if t in positions_by_ticker else 0.0) or 0.0)
+                for t in crypto_tickers
             )
-            headroom = max(0.0, effective_crypto_cap_usd - curr_crypto_rem)
+            headroom = max(0.0, allocation_plan.crypto_cap_usd - curr_crypto_rem)
             raw_buy_usd = min(raw_buy_usd, headroom)
             if raw_buy_usd < MIN_ORDER_USD:
                 continue
@@ -898,6 +969,7 @@ def generate_rebalance_outcome(
             f"Scaled BUY allocations pro-rata by {scale * 100:.1f}% to fit available cash pool (${available_cash_usd:,.2f})."
         )
 
+    is_pluang_manual = prof in (BrokerProfile.PLUANG, BrokerProfile.MANUAL_TICKET)
     spent_usd = 0.0
     for bucket, raw_buy_usd, target_pct in valid_buys:
         scaled_buy_usd = min(raw_buy_usd * scale, max(0.0, available_cash_usd - spent_usd))
@@ -915,14 +987,9 @@ def generate_rebalance_outcome(
         if rounded_units <= 0:
             continue
 
-        # Keep whole-share flooring ONLY on non-Pluang venues (Alpaca/Mock native brackets).
-        # Pluang / Manual Ticket supports fractional US ETFs directly.
+        # Whole-share bracket rounding applies only to native-bracket brokers (Pluang supports fractional US ETFs)
         supports_bracket = bool(registry.get(prim, {}).get("supports_bracket", False))
-        if (
-            prof not in (BrokerProfile.PLUANG, BrokerProfile.MANUAL_TICKET)
-            and supports_bracket
-            and math.floor(rounded_units) >= 1
-        ):
+        if supports_bracket and (not is_pluang_manual) and math.floor(rounded_units) >= 1:
             whole_units = float(math.floor(rounded_units))
             _, sched_b = resolve_fee_schedule(ac, "BUY", prof)
             whole_gross = min(
@@ -984,20 +1051,20 @@ def generate_rebalance_outcome(
             )
         )
 
-    # Pre-compute IDR->USD surplus conversion needed for BUYs so FX fee is included in Phase 3 & 4
+    # ======================================================================= #
+    # PHASE 3: NO-CHURN EXPECTED VALUE (EV) GATE (SCALED BY recheck_days)
+    # ======================================================================= #
     total_buy_spend_usd = sum(i.total_value for i in buy_instructions)
     cash_after_sells_usd = valuation.cash_usd + net_sell_proceeds_usd
     if total_buy_spend_usd <= cash_after_sells_usd + EPS:
         idr_converted_usd = 0.0
+        post_broker_cash_usd = cash_after_sells_usd - total_buy_spend_usd
     else:
         idr_converted_usd = min(solvency.deployable_from_idr_usd, total_buy_spend_usd - cash_after_sells_usd)
-    fx_conv_fee_usd = round(idr_converted_usd * get_fx_conversion_fee_pct(prof), 4)
+        post_broker_cash_usd = max(0.0, cash_after_sells_usd + idr_converted_usd - total_buy_spend_usd)
+    fx_conv_fee = round(idr_converted_usd * get_fx_conversion_fee_pct(prof), 4)
 
-    # ======================================================================= #
-    # PHASE 3: HORIZON-AWARE NO-CHURN EXPECTED VALUE (EV) GATE
-    # ======================================================================= #
     active_trades = sell_instructions + buy_instructions
-    eff_ev_mult = spot_pol.ev_friction_multiplier
     if active_trades:
         reallocated_notional_usd = max(
             sum(i.total_value for i in buy_instructions),
@@ -1009,6 +1076,7 @@ def generate_rebalance_outcome(
             reallocated_notional_usd * base_edge * solvency.fx_vulnerability_multiplier * conviction_factor,
             4,
         )
+        eff_ev_mult = spot_pol.ev_friction_multiplier
         fee_preview = _summarize_fees(
             active_trades,
             fx_rate=fx,
@@ -1018,7 +1086,7 @@ def generate_rebalance_outcome(
             ev_badge_text="",
             broker_profile=prof,
             min_ev_mult=eff_ev_mult,
-            fx_conversion_fee_usd=fx_conv_fee_usd,
+            fx_conversion_fee_usd=fx_conv_fee,
         )
         required_benefit_usd = eff_ev_mult * fee_preview.est_round_trip_friction_usd
         is_pure_idle_cash_sweep = (
@@ -1027,29 +1095,23 @@ def generate_rebalance_outcome(
             and len(positions_by_ticker) == 0
         )
 
-        if (
-            not is_pure_idle_cash_sweep
-            and fee_preview.est_round_trip_friction_usd > 0
-            and est_benefit_usd < required_benefit_usd
-        ):
+        if not is_pure_idle_cash_sweep and fee_preview.est_round_trip_friction_usd > 0 and est_benefit_usd < required_benefit_usd:
             ev_note = (
                 f"EV Gate HOLD: est. hedge benefit ${est_benefit_usd:,.2f} < "
                 f"{eff_ev_mult:.2f}x round-trip friction (${required_benefit_usd:,.2f}; "
                 f"ratio {fee_preview.ev_ratio:.2f}x, recheck_days={spot_pol.recheck_days})."
             )
             notes.append(ev_note)
-            # Only convert actually owned holdings into HOLD rows (zero 0-unit ghost cards)
-            pending_tickers = {h.pluang_ticker.upper() for h in pending_holds}
-            converted_holds: list[TradeInstruction] = []
+            owned_holds: list[TradeInstruction] = []
             for owned_tk, pos in positions_by_ticker.items():
-                if owned_tk in pending_tickers or pos.units <= EPS:
+                if pos.units <= EPS and pos.market_value <= EPS:
                     continue
                 b_owned = ticker_to_bucket.get(owned_tk)
                 b_label = b_owned.value if b_owned else "Current Holding"
                 alt_lbl = TRANSLATION_TABLE[b_owned]["id_ticket_alt"] if b_owned else "-"
                 px_u = prices.get(owned_tk) or pos.price or pos.avg_cost
                 ac_u = pos.asset_class or AssetClass(registry.get(owned_tk, {}).get("asset_class", "US_EQUITY"))
-                converted_holds.append(
+                owned_holds.append(
                     _make_trade_instruction(
                         action="HOLD",
                         asset=b_label,
@@ -1066,7 +1128,6 @@ def generate_rebalance_outcome(
                         broker_profile=prof,
                     )
                 )
-            hold_instructions = converted_holds + pending_holds
             fee_summary = FeeSummary(
                 est_round_trip_friction_usd=fee_preview.est_round_trip_friction_usd,
                 est_hedge_benefit_usd=est_benefit_usd,
@@ -1078,7 +1139,7 @@ def generate_rebalance_outcome(
             )
             return RebalanceOutcome(
                 mode="HOLD_NO_ACTION",
-                instructions=hold_instructions,
+                instructions=owned_holds,
                 fee_summary=fee_summary,
                 before_state=before_state,
                 after_state=before_state,
@@ -1119,18 +1180,13 @@ def generate_rebalance_outcome(
         )
 
     post_holdings_usd: dict[str, float] = {
-        t: rem_u * prices.get(t, positions_by_ticker[t].price or 0.0)
+        t: rem_u * (prices.get(t) or positions_by_ticker[t].price or 0.0)
         for t, rem_u in remaining_units_by_ticker.items()
         if rem_u > EPS
     }
     for b_ins in buy_instructions:
         t = b_ins.pluang_ticker.upper()
         post_holdings_usd[t] = post_holdings_usd.get(t, 0.0) + b_ins.net_value
-
-    if total_buy_spend_usd <= cash_after_sells_usd + EPS:
-        post_broker_cash_usd = cash_after_sells_usd - total_buy_spend_usd
-    else:
-        post_broker_cash_usd = max(0.0, cash_after_sells_usd + idr_converted_usd - total_buy_spend_usd)
 
     idr_delta = -round(idr_converted_usd * fx, 2)
     post_liquid_idr = max(solvency.bucket_1_floor_idr, round(profile.liquid_cash_idr + idr_delta, 2))

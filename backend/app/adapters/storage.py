@@ -62,6 +62,8 @@ class StorageAdapter(Protocol):
     def append_trace_event(self, event: AgentTraceEvent) -> None: ...
     def get_trace_events(self, run_id: str) -> list[AgentTraceEvent]: ...
     def get_latest_run_id(self) -> Optional[str]: ...
+    def is_profile_initialized(self) -> bool: ...
+    def reset_workspace(self) -> None: ...
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -132,6 +134,8 @@ class JsonStorageAdapter:
         with self._lock:
             raw = _read_json(self.portfolio_path, None)
             if raw is None:
+                if self.user_id != "default":
+                    return Portfolio(cash_usd=0.0, cash_idr=0.0, holdings={}, trade_history=[])
                 sc = self._default_fixture_scenario()
                 port = Portfolio.model_validate(sc["portfolio"])
                 _write_json_atomic(self.portfolio_path, port.model_dump(mode="json", exclude_none=True))
@@ -238,6 +242,21 @@ class JsonStorageAdapter:
         with self._lock:
             traces = _read_json(self.traces_path, {})
             return traces.get("latest_run_id")
+    
+    def is_profile_initialized(self) -> bool:
+        if self.user_id == "default":
+            return True
+        with self._lock:
+            return self.umkm_path.exists()
+        
+    def reset_workspace(self) -> None:
+        with self._lock:
+            for p in (self.umkm_path, self.portfolio_path, self.proposals_path, self.audit_path, self.traces_path):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
 
 
 class FirestoreStorageAdapter:
@@ -303,6 +322,8 @@ class FirestoreStorageAdapter:
     def load_portfolio(self) -> Portfolio:
         doc = self._col("portfolios").document("active").get()
         if not doc.exists:
+            if self.user_id != "default":
+                return Portfolio(cash_usd=0.0, cash_idr=0.0, holdings={}, trade_history=[])
             sc = _read_json(SCENARIOS_FIXTURE_PATH, {})["scenarios"][0]
             port = Portfolio.model_validate(sc["portfolio"])
             self.save_portfolio(port)
@@ -395,6 +416,17 @@ class FirestoreStorageAdapter:
     def get_latest_run_id(self) -> Optional[str]:
         doc = self._col("meta").document("latest_run").get()
         return doc.to_dict().get("latest_run_id") if doc.exists else None
+
+    def is_profile_initialized(self) -> bool:
+        if self.user_id == "default":
+            return True
+        return bool(self._col("profiles").document("active").get().exists)
+
+    def reset_workspace(self) -> None:
+        self._col("profiles").document("active").delete()
+        self._col("portfolios").document("active").delete()
+        self.supersede_pending_proposals("Cleared by user workspace reset")
+        self._col("meta").document("latest_run").delete()
 
 
 def build_storage_adapter(base_dir: Path = RUNTIME_DATA_DIR) -> StorageAdapter:

@@ -43,6 +43,12 @@ from app.models import (
     Valuation,
     utc_now_iso,
 )
+from app.pluang_catalog import (
+    DEFAULT_GOLD_USD_PER_GRAM,
+    TROY_OZ_TO_GRAMS,
+    get_catalog_asset,
+    resolve_yf_symbol,
+)
 
 log = logging.getLogger(__name__)
 
@@ -148,9 +154,9 @@ class YFinancePriceProvider:
         import yfinance as yf
 
         # Local virtual symbols RDPU / SBN have fixed $1.00 unit NAV parity
-        yf_symbols = [s for s in symbols if s not in ("RDPU", "SBN")]
+        yf_symbols = [s for s in symbols if s not in ("RDPU", "RDPT", "SBN")]
         out: dict[str, float] = {}
-        for local_nav in ("RDPU", "SBN"):
+        for local_nav in ("RDPU", "RDPT", "SBN"):
             if local_nav in symbols:
                 out[local_nav] = 1.0
 
@@ -221,8 +227,31 @@ class PortfolioManager:
         merged.update(_load_json(self.user_assets_path, {}))
         return merged
 
-    def asset_info(self, ticker: str) -> Optional[dict[str, str]]:
-        return self.registry.get(ticker.upper())
+    def asset_info(self, ticker: str) -> Optional[dict[str, Any]]:
+        tk = ticker.upper()
+        info = self.registry.get(tk)
+        if info:
+            return info
+        cat = get_catalog_asset(tk)
+        if cat is not None:
+            return {
+                "yf_symbol": resolve_yf_symbol(cat.symbol, cat.asset_class),
+                "asset_class": cat.asset_class,
+                "native_currency": cat.native_currency,
+                "supports_bracket": cat.supports_bracket,
+                "mock_price_usd": cat.fallback_price_usd,
+            }
+        h = self.portfolio.holdings.get(tk)
+        if h is not None and h.asset_class is not None:
+            ac_val = h.asset_class.value
+            return {
+                "yf_symbol": resolve_yf_symbol(tk, ac_val),
+                "asset_class": ac_val,
+                "native_currency": "IDR" if ac_val in ("IDX_EQUITY", "DIGITAL_GOLD", "MUTUAL_FUND") else "USD",
+                "supports_bracket": False,
+                "mock_price_usd": h.avg_cost if h.avg_cost > 0 else None,
+            }
+        return None
 
     def asset_class_of(self, ticker: str) -> Optional[AssetClass]:
         info = self.asset_info(ticker)
@@ -272,16 +301,35 @@ class PortfolioManager:
 
     # ----------------------------- pricing --------------------------------- #
     def fetch_prices(self, tickers: Iterable[str]) -> tuple[dict[str, PriceQuote], Optional[PriceQuote]]:
-        """Return ({ticker: (price, source)}, usdidr_quote)."""
-        ticker_to_symbol: dict[str, str] = {}
+        """Return ({ticker: (price_in_usd, source)}, usdidr_quote) with automatic IDX & Gold normalization."""
+        ticker_meta: dict[str, tuple[str, str]] = {}
         for t in tickers:
-            info = self.asset_info(t)
+            tk = t.upper()
+            info = self.asset_info(tk)
             if info:
-                ticker_to_symbol[t.upper()] = info["yf_symbol"]
-        symbols = list(set(ticker_to_symbol.values())) + [FX_SYMBOL_USDIDR]
+                ac = str(info.get("asset_class", AssetClass.US_EQUITY.value)).upper()
+                yf_sym = str(info.get("yf_symbol") or resolve_yf_symbol(tk, ac))
+                ticker_meta[tk] = (yf_sym, ac)
+
+        symbols = list({v[0] for v in ticker_meta.values()}) + [FX_SYMBOL_USDIDR]
         quotes = self.price_provider(symbols)
-        prices = {t: quotes[s] for t, s in ticker_to_symbol.items() if s in quotes}
-        return prices, quotes.get(FX_SYMBOL_USDIDR)
+        fx_quote = quotes.get(FX_SYMBOL_USDIDR)
+        fx_rate = fx_quote[0] if (fx_quote and fx_quote[0] > 0) else DEFAULT_FALLBACK_USDIDR
+
+        prices: dict[str, PriceQuote] = {}
+        for tk, (yf_sym, ac) in ticker_meta.items():
+            q = quotes.get(yf_sym)
+            if q is not None:
+                raw_px, src = q
+                if ac == AssetClass.IDX_EQUITY.value or yf_sym.endswith(".JK"):
+                    prices[tk] = (round(raw_px / fx_rate, 6), src)
+                elif ac == AssetClass.DIGITAL_GOLD.value or yf_sym == "GC=F":
+                    prices[tk] = (round(raw_px / TROY_OZ_TO_GRAMS, 4), src)
+                else:
+                    prices[tk] = (raw_px, src)
+            elif ac == AssetClass.DIGITAL_GOLD.value:
+                prices[tk] = (DEFAULT_GOLD_USD_PER_GRAM, "mock")
+        return prices, fx_quote
 
     # ----------------------------- valuation ------------------------------- #
     def valuate(
