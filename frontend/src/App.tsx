@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { api, apiUrl } from './api';
+import { api, apiUrlWithAuth } from './api';
 import { CenterHitlColumn } from './components/CenterHitlColumn';
 import { CsvConfirmModal } from './components/CsvConfirmModal';
 import { LeftSolvencyColumn } from './components/LeftSolvencyColumn';
 import { RightTraceColumn } from './components/RightTraceColumn';
 import { TopScenarioBar } from './components/TopScenarioBar';
+import { AuthModal } from './components/AuthModal';
+import { initAuth } from './firebase';
 import type {
   AgentTraceEvent,
   AuditLogEntry,
@@ -16,6 +18,7 @@ import type {
   SolvencyAssessment,
   UMKMProfile,
   Valuation,
+  AuthUserState
 } from './types';
 
 const DEFAULT_GOAL_BY_SCENARIO: Record<string, string> = {
@@ -29,6 +32,9 @@ const DEFAULT_GOAL_BY_SCENARIO: Record<string, string> = {
 
 export const App: React.FC = () => {
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [authUser, setAuthUser] = useState<AuthUserState | null>(null);
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [recheckDays, setRecheckDays] = useState<number>(7);
   const [scenarios, setScenarios] = useState<ScenarioMeta[]>([]);
   const [activeScenarioId, setActiveScenarioId] = useState<string | null>(
     'preset_1_roastery_hedge'
@@ -64,14 +70,15 @@ export const App: React.FC = () => {
     setIsStreaming(false);
   };
 
-  const subscribeRunSse = useCallback((targetRunId: string) => {
+  const subscribeRunSse = useCallback(async (targetRunId: string) => {
     closeSse();
     if (typeof EventSource === 'undefined') return;
     try {
       setIsStreaming(true);
-      const es = new EventSource(
-        apiUrl(`/api/agent/runs/${encodeURIComponent(targetRunId)}/stream`)
+      const url = await apiUrlWithAuth(
+        `/api/agent/runs/${encodeURIComponent(targetRunId)}/stream`
       );
+      const es = new EventSource(url);
       sseRef.current = es;
 
       es.addEventListener('trace', (evt) => {
@@ -112,6 +119,9 @@ export const App: React.FC = () => {
     setHealth(h);
     setScenarios(sc.scenarios);
     setProfile(profRes.profile);
+    if (profRes.profile?.recheck_days) {
+      setRecheckDays(profRes.profile.recheck_days);
+    }
     const bName = (profRes.profile?.business_name || '').toLowerCase();
     const inferredId = bName.includes('rempah')
       ? 'preset_3_calm_hold'
@@ -132,18 +142,33 @@ export const App: React.FC = () => {
     if (latestRun.run_id) {
       setRunId(latestRun.run_id);
       setTraceEvents(latestRun.events);
+    } else {
+      setRunId(null);
+      setTraceEvents([]);
     }
   }, []);
 
   useEffect(() => {
-    refreshCoreState().catch((err: unknown) => {
-      setErrorBanner(
-        err instanceof Error
-          ? `Backend connection error: ${err.message}. Start FastAPI on port 8000.`
-          : 'Failed to connect to FastAPI backend.'
-      );
-    });
-    return () => closeSse();
+    let cancelled = false;
+    (async () => {
+      try {
+        const user = await initAuth();
+        if (cancelled) return;
+        setAuthUser(user);
+        await refreshCoreState();
+      } catch (err: unknown) {
+        if (cancelled) return;
+        setErrorBanner(
+          err instanceof Error
+            ? `Backend connection error: ${err.message}.`
+            : 'Failed to initialize session or connect to backend.'
+        );
+      }
+    })();
+    return () => {
+      cancelled = true;
+      closeSse();
+    };
   }, [refreshCoreState]);
 
   const handleSelectScenario = async (scenarioId: string) => {
@@ -155,6 +180,8 @@ export const App: React.FC = () => {
       setActiveScenarioId(scenarioId);
       setGoal(DEFAULT_GOAL_BY_SCENARIO[scenarioId] ?? goal);
       setProfile(res.profile);
+      const nextRecheck = res.profile.recheck_days ?? recheckDays;
+      setRecheckDays(nextRecheck);
       setSolvency(res.solvency);
       setValuation(res.valuation);
 
@@ -170,11 +197,11 @@ export const App: React.FC = () => {
       setIsRunningAgent(true);
       setTraceEvents([]);
       const agentGoal = DEFAULT_GOAL_BY_SCENARIO[scenarioId] ?? goal;
-      const runRes = await api.runAgent(agentGoal);
+      const runRes = await api.runAgent(agentGoal, undefined, nextRecheck);
       setRunId(runRes.run_id);
       setProposal(runRes.proposal);
       setTraceEvents(runRes.events);
-      subscribeRunSse(runRes.run_id);
+      void subscribeRunSse(runRes.run_id);
       const updatedAud = await api.getAuditLog();
       setAuditLog(updatedAud.entries);
     } catch (err: unknown) {
@@ -191,11 +218,11 @@ export const App: React.FC = () => {
     setIsRunningAgent(true);
     setTraceEvents([]);
     try {
-      const runRes = await api.runAgent(goal);
+      const runRes = await api.runAgent(goal, undefined, recheckDays);
       setRunId(runRes.run_id);
       setProposal(runRes.proposal);
       setTraceEvents(runRes.events);
-      subscribeRunSse(runRes.run_id);
+      void subscribeRunSse(runRes.run_id);
       const [audRes, h] = await Promise.all([api.getAuditLog(), api.getHealth()]);
       setAuditLog(audRes.entries);
       setHealth(h);
@@ -212,6 +239,9 @@ export const App: React.FC = () => {
     try {
       const res = await api.updateProfile(updated);
       setProfile(res.profile);
+      if (res.profile?.recheck_days) {
+        setRecheckDays(res.profile.recheck_days);
+      }
       setSolvency(res.solvency);
       const aud = await api.getAuditLog();
       setAuditLog(aud.entries);
@@ -386,12 +416,16 @@ export const App: React.FC = () => {
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
       <TopScenarioBar
         health={health}
+        authUser={authUser}
         scenarios={scenarios}
         activeScenarioId={activeScenarioId}
         goal={goal}
+        recheckDays={recheckDays}
         onGoalChange={setGoal}
+        onRecheckDaysChange={setRecheckDays}
         onSelectScenario={handleSelectScenario}
         onRunAgent={handleRunAgent}
+        onOpenAuthModal={() => setShowAuthModal(true)}
         isRunningAgent={isRunningAgent}
         isLoadingScenario={isLoadingScenario}
       />
@@ -402,6 +436,18 @@ export const App: React.FC = () => {
             {errorBanner}
           </div>
         </div>
+      )}
+
+      {showAuthModal && (
+        <AuthModal
+          authUser={authUser}
+          onClose={() => setShowAuthModal(false)}
+          onAuthChanged={async (nextUser, notice) => {
+            setAuthUser(nextUser);
+            setActionNotice(notice);
+            await refreshCoreState();
+          }}
+        />
       )}
 
       {csvPreview && (
@@ -442,11 +488,11 @@ export const App: React.FC = () => {
           />
         </div>
 
-        <div className="lg:col-span-3 lg:sticky lg:top-[168px]">
+        <div className="lg:col-span-3 lg:sticky lg:top-[128px]">
           <RightTraceColumn runId={runId} events={traceEvents} isStreaming={isStreaming} />
         </div>
       </main>
     </div>
   );
-};
+}
 export default App;

@@ -1,20 +1,11 @@
 """
-Pluggable Persistence Layer (`StorageAdapter` Protocol).
-
-Implementations:
-1. ``JsonStorageAdapter`` (Default, ``STORAGE_MODE=JSON``):
-   - Zero external credentials required.
-   - Atomic file writes (``.tmp`` + ``fsync`` + ``os.replace`` + ``.bak`` backup).
-   - Process-wide ``threading.RLock`` protecting atomic HITL proposal transitions so
-     concurrent double-click / multi-request approvals can NEVER double-execute orders.
-2. ``FirestoreStorageAdapter`` (Cloud-ready, ``STORAGE_MODE=FIRESTORE``):
-   - Uses Google Cloud Firestore transactions for atomic distributed HITL approval locking.
-   - Activated only when ``STORAGE_MODE=FIRESTORE`` and credentials exist.
+Pluggable Persistence Layer (`StorageAdapter` Protocol) with Per-User Isolation.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import threading
 from pathlib import Path
@@ -42,16 +33,23 @@ from app.models import (
 
 T = TypeVar("T")
 
-# Shared re-entrant lock across JsonStorageAdapter instances pointing to local runtime files
 _GLOBAL_STORAGE_LOCK = threading.RLock()
+_SAFE_UID_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def _sanitize_uid(user_id: str) -> str:
+    cleaned = _SAFE_UID_RE.sub("_", (user_id or "").strip())[:128]
+    return cleaned or "default"
 
 
 class StorageAdapter(Protocol):
+    def for_user(self, user_id: str) -> "StorageAdapter": ...
     def load_umkm_profile(self) -> UMKMProfile: ...
     def save_umkm_profile(self, profile: UMKMProfile) -> None: ...
     def load_portfolio(self) -> Portfolio: ...
     def save_portfolio(self, portfolio: Portfolio) -> None: ...
     def save_proposal(self, proposal: ExecutionProposal) -> None: ...
+    def supersede_pending_proposals(self, reason: str = "Superseded by scenario switch") -> int: ...
     def get_proposal(self, proposal_id: str) -> Optional[ExecutionProposal]: ...
     def list_proposals(self, limit: int = 25) -> list[ExecutionProposal]: ...
     def mutate_proposal_atomic(
@@ -90,16 +88,24 @@ def _write_json_atomic(path: Path, payload: Any, keep_backup: bool = True) -> No
 
 
 class JsonStorageAdapter:
-    """Thread-safe atomic JSON storage adapter for offline-first local execution."""
+    """Thread-safe atomic JSON storage adapter with per-user subdirectory isolation."""
 
-    def __init__(self, base_dir: Path = RUNTIME_DATA_DIR):
-        self.base_dir = Path(base_dir)
+    def __init__(self, base_dir: Path = RUNTIME_DATA_DIR, user_id: str = "default"):
+        self.root_dir = Path(base_dir)
+        self.user_id = _sanitize_uid(user_id)
+        self.base_dir = self.root_dir if self.user_id == "default" else (self.root_dir / "users" / self.user_id)
         self.umkm_path = self.base_dir / UMKM_PROFILE_PATH.name
         self.portfolio_path = self.base_dir / PORTFOLIO_PATH.name
         self.proposals_path = self.base_dir / PROPOSALS_PATH.name
         self.audit_path = self.base_dir / AUDIT_LOG_PATH.name
         self.traces_path = self.base_dir / TRACES_PATH.name
         self._lock = _GLOBAL_STORAGE_LOCK
+
+    def for_user(self, user_id: str) -> "JsonStorageAdapter":
+        uid = _sanitize_uid(user_id)
+        if uid == self.user_id:
+            return self
+        return JsonStorageAdapter(base_dir=self.root_dir, user_id=uid)
 
     def _default_fixture_scenario(self) -> dict[str, Any]:
         raw = _read_json(SCENARIOS_FIXTURE_PATH, {})
@@ -108,7 +114,6 @@ class JsonStorageAdapter:
             return scenarios[0]
         raise RuntimeError(f"Synthetic scenarios fixture missing at {SCENARIOS_FIXTURE_PATH}")
 
-    # ----------------------------- UMKM Profile ---------------------------- #
     def load_umkm_profile(self) -> UMKMProfile:
         with self._lock:
             raw = _read_json(self.umkm_path, None)
@@ -123,7 +128,6 @@ class JsonStorageAdapter:
         with self._lock:
             _write_json_atomic(self.umkm_path, profile.model_dump(mode="json"))
 
-    # ----------------------------- Portfolio ------------------------------- #
     def load_portfolio(self) -> Portfolio:
         with self._lock:
             raw = _read_json(self.portfolio_path, None)
@@ -138,7 +142,6 @@ class JsonStorageAdapter:
         with self._lock:
             _write_json_atomic(self.portfolio_path, portfolio.model_dump(mode="json", exclude_none=True))
 
-    # ----------------------------- Proposals (Atomic HITL) ----------------- #
     def _load_all_proposals_unlocked(self) -> dict[str, dict[str, Any]]:
         data = _read_json(self.proposals_path, {})
         return data if isinstance(data, dict) else {}
@@ -185,13 +188,6 @@ class JsonStorageAdapter:
         proposal_id: str,
         mutator: Callable[[ExecutionProposal], tuple[ExecutionProposal, T]],
     ) -> tuple[ExecutionProposal, T]:
-        """
-        Execute an atomic read-modify-write transition under the storage RLock.
-
-        Guarantees that concurrent approval requests serialize cleanly: the second
-        caller sees the already-mutated status (e.g., ``EXECUTED``) and returns
-        idempotently without placing duplicate broker orders.
-        """
         with self._lock:
             store = self._load_all_proposals_unlocked()
             raw = store.get(proposal_id)
@@ -203,7 +199,6 @@ class JsonStorageAdapter:
             _write_json_atomic(self.proposals_path, store)
             return updated, result
 
-    # ----------------------------- Immutable Audit Log --------------------- #
     def append_audit_log(self, entry: AuditLogEntry) -> None:
         with self._lock:
             logs = _read_json(self.audit_path, [])
@@ -221,7 +216,6 @@ class JsonStorageAdapter:
             parsed.sort(key=lambda e: e.timestamp, reverse=True)
             return parsed[:limit]
 
-    # ----------------------------- Agent Trace Events ---------------------- #
     def append_trace_event(self, event: AgentTraceEvent) -> None:
         with self._lock:
             traces = _read_json(self.traces_path, {"runs": {}, "latest_run_id": None})
@@ -248,18 +242,21 @@ class JsonStorageAdapter:
 
 class FirestoreStorageAdapter:
     """
-    Production-ready Google Cloud Firestore adapter using atomic Firestore transactions
-    for HITL proposal transitions. Activated only when STORAGE_MODE=FIRESTORE.
+    Production Google Cloud Firestore adapter scoping all state under
+    `{prefix}_users/{uid}/{collection}` with atomic Firestore transactions.
     """
 
     def __init__(
         self,
         project_id: Optional[str] = None,
         collection_prefix: Optional[str] = None,
+        user_id: str = "default",
+        db_client: Any = None,
     ):
         self.project_id = project_id or os.getenv("GOOGLE_CLOUD_PROJECT") or ""
         self.prefix = collection_prefix or os.getenv("FIRESTORE_COLLECTION_PREFIX", "treasury_copilot")
-        if not self.project_id:
+        self.user_id = _sanitize_uid(user_id)
+        if not self.project_id and db_client is None:
             raise RuntimeError(
                 "STORAGE_MODE=FIRESTORE requires GOOGLE_CLOUD_PROJECT and Application Default Credentials. "
                 "Set STORAGE_MODE=JSON in .env for offline/zero-key local operation."
@@ -271,10 +268,25 @@ class FirestoreStorageAdapter:
                 "google-cloud-firestore package is not installed. Install it before enabling STORAGE_MODE=FIRESTORE."
             ) from exc
         self._firestore = firestore
-        self._db = firestore.Client(project=self.project_id)
+        self._db = db_client if db_client is not None else firestore.Client(project=self.project_id)
+
+    def for_user(self, user_id: str) -> "FirestoreStorageAdapter":
+        uid = _sanitize_uid(user_id)
+        if uid == self.user_id:
+            return self
+        return FirestoreStorageAdapter(
+            project_id=self.project_id,
+            collection_prefix=self.prefix,
+            user_id=uid,
+            db_client=self._db,
+        )
 
     def _col(self, suffix: str):
-        return self._db.collection(f"{self.prefix}_{suffix}")
+        return (
+            self._db.collection(f"{self.prefix}_users")
+            .document(self.user_id)
+            .collection(suffix)
+        )
 
     def load_umkm_profile(self) -> UMKMProfile:
         doc = self._col("profiles").document("active").get()
@@ -300,7 +312,26 @@ class FirestoreStorageAdapter:
     def save_portfolio(self, portfolio: Portfolio) -> None:
         self._col("portfolios").document("active").set(portfolio.model_dump(mode="json", exclude_none=True))
 
+    def supersede_pending_proposals(
+        self,
+        reason: str = "Superseded by scenario switch",
+        exclude_id: Optional[str] = None,
+    ) -> int:
+        docs = self._col("proposals").where("status", "==", ProposalStatus.PENDING_APPROVAL.value).stream()
+        count = 0
+        for doc in docs:
+            if exclude_id and doc.id == exclude_id:
+                continue
+            doc.reference.update({"status": ProposalStatus.SUPERSEDED.value, "decision_note": reason})
+            count += 1
+        return count
+
     def save_proposal(self, proposal: ExecutionProposal) -> None:
+        if proposal.status == ProposalStatus.PENDING_APPROVAL:
+            self.supersede_pending_proposals(
+                f"Superseded by newer proposal {proposal.proposal_id}",
+                exclude_id=proposal.proposal_id,
+            )
         self._col("proposals").document(proposal.proposal_id).set(proposal.model_dump(mode="json"))
 
     def get_proposal(self, proposal_id: str) -> Optional[ExecutionProposal]:

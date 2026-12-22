@@ -1,3 +1,5 @@
+import { getAuthHeaders, getSseAuthQuery } from './firebase';
+
 const RAW_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '';
 export const API_BASE_URL = RAW_BASE.replace(/\/+$/, '');
 
@@ -6,14 +8,24 @@ export function apiUrl(path: string): string {
   return `${API_BASE_URL}${clean}`;
 }
 
+export async function apiUrlWithAuth(path: string): Promise<string> {
+  const base = apiUrl(path);
+  const authQuery = await getSseAuthQuery();
+  const sep = base.includes('?') ? '&' : '?';
+  return `${base}${sep}${authQuery}`;
+}
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const authHeaders = await getAuthHeaders();
   const resp = await fetch(apiUrl(path), {
     ...init,
     headers: {
+      ...authHeaders,
       ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
       ...(init?.headers ?? {}),
     },
   });
+
   if (!resp.ok) {
     let errText = `HTTP ${resp.status}`;
     try {
@@ -107,7 +119,7 @@ export const api = {
       catalysts: MacroCatalyst[];
     }>('/api/macro'),
 
-  runAgent: (goal: string, capOverridePct?: number) =>
+  runAgent: (goal: string, capOverridePct?: number, recheckDays?: number) =>
     requestJson<{
       run_id: string;
       agent_engine: string;
@@ -119,6 +131,7 @@ export const api = {
       body: JSON.stringify({
         goal,
         ...(capOverridePct !== undefined ? { cap_override_pct: capOverridePct } : {}),
+        ...(recheckDays !== undefined ? { recheck_days: recheckDays } : {}),
       }),
     }),
 

@@ -20,6 +20,8 @@ from typing import Optional
 from app.config import ASSET_REGISTRY, Bucket
 from app.models import AllocationPlan, MacroRegime, MacroSnapshot, SolvencyAssessment
 
+from app.spot_policy import compute_spot_policy
+
 # Baseline global weights at 20% USD COGS baseline (summing to 90.0%, leaving 10.0% USD liquidity reserve)
 BASE_REGIME_SLEEVES: dict[MacroRegime, dict[Bucket, float]] = {
     MacroRegime.NEUTRAL: {
@@ -95,6 +97,7 @@ def compute_allocation_plan(
     rationale: Optional[str] = None,
     cap_override_pct: Optional[float] = None,
     shariah_mode: Optional[bool] = None,
+    recheck_days: int = 7
 ) -> AllocationPlan:
     """
     Deterministically map (macro_regime, solvency, multi-currency net FX exposure,
@@ -131,6 +134,18 @@ def compute_allocation_plan(
     crypto_cap_pct = round(min(100.0, (solvency.crypto_cap_usd / deployable) * 100.0), 2) if deployable > 0 else 0.0
 
     weights: dict[Bucket, float] = {b: BASE_REGIME_SLEEVES[macro_regime].get(b, 0.0) for b in Bucket}
+
+    spot_pol = compute_spot_policy(recheck_days)
+    crypto_cap_pct = round(crypto_cap_pct * spot_pol.crypto_cap_scale, 2)
+    weights: dict[Bucket, float] = {b: BASE_REGIME_SLEEVES[macro_regime].get(b, 0.0) for b in Bucket}
+
+    if spot_pol.growth_cap_scale < 1.0 and weights[Bucket.RISK_ON] > 0:
+        trimmed_g = round(weights[Bucket.RISK_ON] * (1.0 - spot_pol.growth_cap_scale), 2)
+        weights[Bucket.RISK_ON] = round(weights[Bucket.RISK_ON] - trimmed_g, 2)
+        weights[Bucket.HEDGE] = round(weights[Bucket.HEDGE] + trimmed_g, 2)
+        notes.append(
+            f"Applied recheck_days={spot_pol.recheck_days}d horizon cap: shifted {trimmed_g:.1f}% from Risk-On to Cash Sweep."
+        )
 
     # 1. Avoid long-duration IGOV (7.37y) when global yields are spiking
     yields_rising, y10_pct, y10_chg_bp = _are_global_yields_rising(snapshot)

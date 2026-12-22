@@ -50,16 +50,17 @@ def validate_bracket_and_leverage_invariants(
             return False, notes, err
 
         if ins.order_class == "BRACKET" or ins.stop_loss_price is not None or ins.take_profit_price is not None:
+            entry_ref = ins.limit_price if ins.order_type == "LIMIT" else (ins.limit_price or ins.mid_price)
             if (
-                ins.limit_price is None
+                entry_ref is None
                 or ins.stop_loss_price is None
                 or ins.take_profit_price is None
-                or not (ins.stop_loss_price < ins.limit_price < ins.take_profit_price)
+                or not (ins.stop_loss_price < entry_ref < ins.take_profit_price)
             ):
                 err = (
                     f"Invalid bracket geometry on {ins.pluang_ticker}: "
-                    f"SL={ins.stop_loss_price}, Limit={ins.limit_price}, TP={ins.take_profit_price} "
-                    f"(must satisfy SL < Limit < TP)."
+                    f"SL={ins.stop_loss_price}, Entry={entry_ref}, TP={ins.take_profit_price} "
+                    f"(must satisfy SL < Entry < TP)."
                 )
                 notes.append(f"FAIL [BRACKET_GEOMETRY]: {err}")
                 return False, notes, err

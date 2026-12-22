@@ -75,9 +75,11 @@ def test_pluang_us_equity_and_rdpu_friction():
     eq_buy = calculate_net_execution(
         Side.BUY, AssetClass.US_EQUITY, 100.0, gross_cash=1000.0, broker_profile=BrokerProfile.PLUANG
     )
+    # Verified 2026 Pluang US ETF buy: 0.30% comm + $0.10 JFX/KBI cap + cent-rounded 11% VAT ($0.34)
     assert eq_buy.exec_price == pytest.approx(100.2)
-    assert eq_buy.units == pytest.approx(1000.0 / (100.2 * 1.00333))
-    assert eq_buy.tax_ppn_usd > 0.0  # 11% VAT on 0.30% broker fee
+    assert eq_buy.tax_ppn_usd == pytest.approx(0.34, abs=0.01)
+    assert eq_buy.fee_usd == pytest.approx(3.4297, abs=0.01)
+    assert eq_buy.units == pytest.approx((1000.0 - eq_buy.fee_usd) / 100.2)
 
     # Indonesian RDPU money market mutual fund: 0% fee and 0% spread
     rdpu_sell = calculate_net_execution(

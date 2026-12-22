@@ -13,3 +13,4 @@ python-multipart>=0.0.9
 httpx>=0.27
 pytest>=8.0
 google-cloud-firestore>=2.20
+firebase-admin>=6.6

@@ -73,6 +73,9 @@ from app.portfolio_manager import PortfolioManager, YFinancePriceProvider
 from app.rebalancer import RebalanceOutcome, generate_rebalance_outcome
 from app.solvency import assess_solvency
 
+from app.consultation_brief import generate_consultation_brief
+from app.spot_policy import compute_spot_policy
+
 log = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------- #
@@ -702,6 +705,7 @@ class TreasuryToolWorkspace:
         cap_override_pct: Optional[float] = None,
         price_cache_path=PRICE_CACHE_PATH,
         macro_cache_path=MACRO_CACHE_PATH,
+        recheck_days: Optional[int] = None
     ):
         self.run_id = run_id
         self.user_goal = user_goal
@@ -714,6 +718,7 @@ class TreasuryToolWorkspace:
         self.cap_override_pct = cap_override_pct
         self.price_cache_path = price_cache_path
         self.macro_cache_path = macro_cache_path
+        self.recheck_days_override = recheck_days
 
         self.profile: Optional[UMKMProfile] = None
         self.pm: Optional[PortfolioManager] = None
@@ -878,6 +883,7 @@ class TreasuryToolWorkspace:
             snapshot=self.snapshot,
             rationale=rationale or None,
             cap_override_pct=self.cap_override_pct,
+            recheck_days=self._effective_recheck_days()
         )
         self.allocation_plan = plan
         res = plan.model_dump(mode="json")
@@ -904,7 +910,7 @@ class TreasuryToolWorkspace:
         """Run 4-phase rebalancer (Solvency Gate -> Cascading SELL -> Pro-Rata BUY -> 2.5x EV Gate)."""
         t0 = time.perf_counter()
         eff_broker = (broker_mode or "").strip().upper()
-        if not eff_broker or eff_broker == "ACTIVE":
+        if not eff_broker or eff_broker in ("ACTIVE", "DEFAULT"):
             eff_broker = self.broker_mode.upper()
         self.emitter.emit(
             AgentTraceEventType.TOOL_CALL,
@@ -927,6 +933,7 @@ class TreasuryToolWorkspace:
             registry=self.pm.registry,
             prices=self.prices_flat,
             broker_profile=self.broker_fee_profile,
+            recheck_days=self._effective_recheck_days()
         )
         self.rebalance_outcome = outcome
         summary = {
@@ -971,10 +978,11 @@ class TreasuryToolWorkspace:
         expires_at = compute_expiry_iso(created_at, PROPOSAL_TTL_SECONDS)
         prop_id = f"prop_{uuid.uuid4().hex[:10]}"
         idem_key = f"idem_{prop_id}"
-
+        spot_pol = compute_spot_policy(self._effective_recheck_days())
+        
         if self.rebalance_outcome.mode == "HOLD_NO_ACTION":
             anti_churn_line = (
-                "Anti-Churn Gate: HOLD TRIGGERED — Drift inside band / below 2.50x friction hurdle; 0 orders staged"
+                f"Anti-Churn Gate: HOLD TRIGGERED — Drift inside band / below {spot_pol.ev_friction_multiplier:.2f}x friction hurdle; 0 orders staged"
             )
         elif self.rebalance_outcome.mode == "EMERGENCY_RECALL":
             anti_churn_line = (
@@ -982,7 +990,7 @@ class TreasuryToolWorkspace:
             )
         else:
             anti_churn_line = (
-                f"EV Anti-Churn Gate: PASSED (ratio {self.rebalance_outcome.fee_summary.ev_ratio:.2f}x vs 2.50x min)"
+                f"EV Anti-Churn Gate: PASSED (ratio {self.rebalance_outcome.fee_summary.ev_ratio:.2f}x vs {spot_pol.ev_friction_multiplier:.2f}x min)"
             )
 
         mech_ok, mech_notes, mech_err = validate_bracket_and_leverage_invariants(
@@ -1004,6 +1012,17 @@ class TreasuryToolWorkspace:
             "Pre-Stage Solvency, Friction & Risk Cap Guardrails Verified",
             " | ".join(guardrail_notes),
             payload={"checks": guardrail_notes},
+        )
+        
+        brief_text, brief_src = generate_consultation_brief(
+            profile=self.profile,
+            solvency=self.solvency,
+            valuation=self.valuation,
+            allocation_plan=self.allocation_plan,
+            rebalance_outcome=self.rebalance_outcome,
+            macro_snapshot=self.snapshot,
+            recheck_days=spot_pol.recheck_days,
+            use_llm=False,
         )
 
         proposal = ExecutionProposal(
@@ -1034,6 +1053,9 @@ class TreasuryToolWorkspace:
             cap_override_pct=self.cap_override_pct,
             idr_cash_delta=self.rebalance_outcome.idr_cash_delta,
             guardrail_checks=guardrail_notes,
+            recheck_days=spot_pol.recheck_days,
+            consultation_brief=brief_text,
+            consultation_brief_source=brief_src,
         )
         self.storage.save_proposal(proposal)
         self.staged_proposal = proposal
@@ -1064,6 +1086,13 @@ class TreasuryToolWorkspace:
             payload={"proposal_id": proposal.proposal_id, "mode": proposal.mode, "expires_at": proposal.expires_at},
         )
         return out
+    
+    def _effective_recheck_days(self) -> int:
+        if self.recheck_days_override is not None:
+            return compute_spot_policy(self.recheck_days_override).recheck_days
+        if self.profile is not None:
+            return compute_spot_policy(getattr(self.profile, "recheck_days", 7)).recheck_days
+        return 7
 
 
 @dataclass
@@ -1100,6 +1129,7 @@ class TreasuryAgentOrchestrator:
         mode_override: Optional[str] = None,
         cap_override_pct: Optional[float] = None,
         on_event: Optional[Callable[[AgentTraceEvent], None]] = None,
+        recheck_days: Optional[int] = None
     ) -> CopilotRunResult:
         cfg = get_runtime_settings()
         req_mode = (mode_override or cfg.agent_mode.value).strip().upper()
@@ -1168,6 +1198,7 @@ class TreasuryAgentOrchestrator:
             cap_override_pct=cap_override_pct,
             price_cache_path=self.price_cache_path,
             macro_cache_path=self.macro_cache_path,
+            recheck_days=recheck_days
         )
 
         if use_live_sdk:

@@ -139,6 +139,8 @@ class UMKMProfile(BaseModel):
         if self.input_mode == "ADVANCED_CFO" and self.advanced_cfo is not None:
             return self.advanced_cfo.shariah_compliant_only
         return self.shariah_compliant_only
+    recheck_days: int = Field(default=7, ge=1, le=60, description="Portfolio review cadence in days (1-60) governing Bucket 3 swing rules.")
+
 
 
 UMKMFinancialInput = UMKMProfile
@@ -446,12 +448,13 @@ class ExecutionResult(BaseModel):
     tax_pph_usd: float = 0.0
     exchange_fee_usd: float = 0.0
     spread_cost_usd: float
+    fx_conversion_fee_usd: float = 0.0
     net_value: float
     tax_regime_note: str = ""
 
     @property
     def total_friction_usd(self) -> float:
-        return self.fee_usd + self.spread_cost_usd
+        return self.fee_usd + self.spread_cost_usd + self.fx_conversion_fee_usd
 
 
 class TradeInstruction(BaseModel):
@@ -467,6 +470,9 @@ class TradeInstruction(BaseModel):
     tax_pph_usd: float = 0.0
     exchange_fee_usd: float = 0.0
     spread_cost_usd: float = 0.0
+    fx_conversion_fee_usd: float = 0.0
+    currency: Literal["USD", "IDR"] = "USD"
+    display_price: Optional[float] = None
     net_value: float = 0.0
     mid_price: Optional[float] = None
     exec_price: Optional[float] = None
@@ -530,6 +536,8 @@ class FeeSummary(BaseModel):
     total_tax_pph_usd: float = 0.0
     total_exchange_fee_usd: float = 0.0
     total_spread_cost_usd: float = 0.0
+    total_fx_conversion_fee_usd: float = 0.0
+    dividend_tax_note: str = "Unleveraged US ETFs carry 15% US dividend withholding tax on Pluang."
     total_one_way_friction_usd: float = 0.0
     total_one_way_friction_idr: float = 0.0
     est_round_trip_friction_usd: float = 0.0
@@ -607,6 +615,9 @@ class ExecutionProposal(BaseModel):
     fee_summary: FeeSummary
 
     cap_override_pct: Optional[float] = None
+    recheck_days: int = 7
+    consultation_brief: str = ""
+    consultation_brief_source: Literal["GEMINI", "TEMPLATE"] = "TEMPLATE"
     idr_cash_delta: float = 0.0
     guardrail_checks: list[str] = Field(default_factory=list)
     receipts: list[BrokerOrderReceipt] = Field(default_factory=list)

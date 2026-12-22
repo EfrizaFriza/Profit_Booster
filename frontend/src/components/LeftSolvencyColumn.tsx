@@ -755,6 +755,27 @@ export const LeftSolvencyColumn: React.FC<Props> = ({
               </div>
             )}
 
+            <div>
+              <div className="flex justify-between text-[11px] text-slate-400 mb-1">
+                <label>Bucket 3 Review Horizon (recheck_days)</label>
+                <span className="font-bold text-cyan-300 tabular-nums">
+                  {draft.recheck_days ?? 7}d
+                </span>
+              </div>
+              <input
+                type="number"
+                min="1"
+                max="60"
+                step="1"
+                value={draft.recheck_days ?? 7}
+                onChange={(e) => {
+                  const val = Math.min(60, Math.max(1, Math.round(Number(e.target.value) || 7)));
+                  setDraft({ ...draft, recheck_days: val });
+                }}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-100 tabular-nums"
+              />
+            </div>
+
             <button
               type="submit"
               disabled={isSaving}

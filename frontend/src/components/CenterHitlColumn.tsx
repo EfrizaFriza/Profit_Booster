@@ -30,12 +30,19 @@ interface Props {
   lastActionNotice: string | null;
 }
 
-function renderOrderBadge(ins: TradeInstruction) {
+function renderOrderBadge(ins: TradeInstruction, proposalMode?: string) {
   if (ins.action === 'HOLD') return null;
   if (ins.order_type === 'MARKET') {
+    const isEmergency = proposalMode === 'EMERGENCY_RECALL';
     return (
-      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-rose-500/20 text-rose-200 border border-rose-500/40">
-        MARKET &bull; EMERGENCY
+      <span
+        className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+          isEmergency
+            ? 'bg-rose-500/20 text-rose-200 border-rose-500/40'
+            : 'bg-cyan-500/20 text-cyan-200 border-cyan-500/40'
+        }`}
+      >
+        {isEmergency ? 'MARKET • EMERGENCY' : 'MARKET • SHORT HORIZON'}
       </span>
     );
   }
@@ -84,6 +91,8 @@ export const CenterHitlColumn: React.FC<Props> = ({
   const [showCapEditor, setShowCapEditor] = useState(false);
   const [customCapPct, setCustomCapPct] = useState(50);
   const [copiedTicketId, setCopiedTicketId] = useState<string | null>(null);
+  const [showDriftTools, setShowDriftTools] = useState(driftEnabled);
+  const [copiedBrief, setCopiedBrief] = useState(false);
 
   useEffect(() => {
     if (!proposal) return;
@@ -126,6 +135,16 @@ export const CenterHitlColumn: React.FC<Props> = ({
     }
   };
 
+  const copyBriefText = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedBrief(true);
+      setTimeout(() => setCopiedBrief(false), 2000);
+    } catch {
+      // clipboard unavailable
+    }
+  };
+
   const isPending = proposal?.status === 'PENDING_APPROVAL' && !countdown.expired;
 
   const evBadgeLabel =
@@ -136,38 +155,54 @@ export const CenterHitlColumn: React.FC<Props> = ({
 
   return (
     <div className="space-y-4">
-      {/* Pre-Commit Guardrail Drift Simulator Bar */}
-      <section className="rounded-2xl bg-slate-900 border border-slate-800 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <ShieldAlert className={`h-4 w-4 ${driftEnabled ? 'text-rose-400' : 'text-slate-400'}`} />
-          <div>
-            <div className="text-xs font-bold text-slate-200">
-              Pre-Commit Guardrail Test: Simulate Price Drift (&gt;1.0%)
-            </div>
-            <div className="text-[11px] text-slate-400">
-              Injects +{(driftPct * 100).toFixed(1)}% simulated quote slippage in the active broker adapter so clicking{' '}
-              <strong>Approve</strong> triggers a live <code>ABORTED_DRIFT</code> circuit breaker.
-            </div>
-          </div>
-        </div>
-        <label className="inline-flex items-center gap-2 cursor-pointer select-none">
-          <input
-            type="checkbox"
-            checked={driftEnabled}
-            onChange={(e) => onToggleDrift(e.target.checked)}
-            className="sr-only peer"
-          />
-          <div className="w-10 h-5 bg-slate-800 rounded-full peer peer-checked:bg-rose-500 relative transition-colors border border-slate-700">
-            <div
-              className={`h-3.5 w-3.5 rounded-full bg-white absolute top-0.5 transition-transform ${
-                driftEnabled ? 'translate-x-5' : 'translate-x-0.5'
-              }`}
-            />
-          </div>
-          <span className={`text-xs font-bold ${driftEnabled ? 'text-rose-300' : 'text-slate-400'}`}>
-            {driftEnabled ? 'DRIFT ON (+2.5%)' : 'NORMAL'}
+      {/* Collapsible Pre-Commit Guardrail Stress-Test Bar */}
+      <section className="rounded-2xl bg-slate-900 border border-slate-800 px-4 py-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setShowDriftTools((v) => !v)}
+            className="inline-flex items-center gap-2 text-xs font-semibold text-slate-300 hover:text-white cursor-pointer"
+          >
+            <ShieldAlert className={`h-4 w-4 ${driftEnabled ? 'text-rose-400' : 'text-slate-400'}`} />
+            <span>Pre-Commit Guardrail Stress-Test</span>
+          </button>
+          <span
+            className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+              driftEnabled
+                ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                : 'bg-slate-950 text-slate-400 border-slate-800'
+            }`}
+          >
+            {driftEnabled ? `DRIFT +${(driftPct * 100).toFixed(1)}% ACTIVE` : 'GUARDRAILS NORMAL'}
           </span>
-        </label>
+        </div>
+
+        {(showDriftTools || driftEnabled) && (
+          <div className="mt-2.5 pt-2.5 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-[11px] text-slate-400 max-w-md">
+              Injects +{(driftPct * 100).toFixed(1)}% quote drift before commit so clicking{' '}
+              <strong>Approve</strong> verifies the live <code>ABORTED_DRIFT</code> circuit breaker.
+            </div>
+            <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={driftEnabled}
+                onChange={(e) => onToggleDrift(e.target.checked)}
+                className="sr-only peer"
+              />
+              <div className="w-10 h-5 bg-slate-800 rounded-full peer peer-checked:bg-rose-500 relative transition-colors border border-slate-700">
+                <div
+                  className={`h-3.5 w-3.5 rounded-full bg-white absolute top-0.5 transition-transform ${
+                    driftEnabled ? 'translate-x-5' : 'translate-x-0.5'
+                  }`}
+                />
+              </div>
+              <span className={`text-xs font-bold ${driftEnabled ? 'text-rose-300' : 'text-slate-400'}`}>
+                {driftEnabled ? 'DRIFT ON' : 'OFF'}
+              </span>
+            </label>
+          </div>
+        )}
       </section>
 
       {lastActionNotice && (
@@ -182,9 +217,8 @@ export const CenterHitlColumn: React.FC<Props> = ({
           <Scale className="h-8 w-8 text-slate-500 mx-auto" />
           <h2 className="text-sm font-bold text-slate-200">No Active Treasury Proposal Staged</h2>
           <p className="text-xs text-slate-400 max-w-md mx-auto">
-            Select one of the 3 UMKM presets above and click{' '}
-            <strong>Run Autonomous Treasury Agent</strong> to execute the 6-tool analysis and stage
-            a Human-in-the-Loop proposal.
+            Enter your balance sheet on the left (or pick a sample from <strong>Sample Business</strong> above)
+            and click <strong>Run Treasury Agent</strong> to stage a Human-in-the-Loop proposal.
           </p>
         </section>
       ) : (
@@ -365,19 +399,20 @@ export const CenterHitlColumn: React.FC<Props> = ({
                     ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
                     : 'bg-slate-800 text-slate-300 border-slate-700';
 
+                const entryPrice = ins.limit_price ?? ins.mid_price;
                 const hasBracketLevels =
                   ins.action === 'BUY' &&
-                  ins.limit_price !== null &&
+                  entryPrice !== null &&
                   ins.stop_loss_price !== null &&
                   ins.take_profit_price !== null;
 
                 const slPct =
-                  hasBracketLevels && ins.limit_price
-                    ? ((ins.stop_loss_price! - ins.limit_price) / ins.limit_price) * 100
+                  hasBracketLevels && entryPrice
+                    ? ((ins.stop_loss_price! - entryPrice) / entryPrice) * 100
                     : 0;
                 const tpPct =
-                  hasBracketLevels && ins.limit_price
-                    ? ((ins.take_profit_price! - ins.limit_price) / ins.limit_price) * 100
+                  hasBracketLevels && entryPrice
+                    ? ((ins.take_profit_price! - entryPrice) / entryPrice) * 100
                     : 0;
 
                 const isBucket2Sweep =
@@ -400,7 +435,7 @@ export const CenterHitlColumn: React.FC<Props> = ({
                         </span>
                         <span className="font-bold text-white">{ins.pluang_ticker}</span>
                         <span className="text-[11px] text-slate-400">({ins.asset})</span>
-                        {renderOrderBadge(ins)}
+                        {renderOrderBadge(ins, proposal.mode)}
                         {ins.action !== 'HOLD' && (
                           <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-950/80 text-emerald-300 border border-emerald-700/50">
                             {ins.leverage_used.toFixed(0)}:1 NO LEVERAGE
@@ -429,7 +464,8 @@ export const CenterHitlColumn: React.FC<Props> = ({
                     {hasBracketLevels && (
                       <div className="rounded-lg bg-slate-900 border border-slate-800 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
                         <span>
-                          Buy At: <strong className="text-cyan-300">{formatUsd(ins.limit_price)}</strong>
+                          {ins.order_type === 'MARKET' ? 'Market Ref:' : 'Buy At:'}{' '}
+                          <strong className="text-cyan-300">{formatUsd(entryPrice)}</strong>
                         </span>
                         <span>
                           Cut Loss:{' '}
@@ -557,6 +593,41 @@ export const CenterHitlColumn: React.FC<Props> = ({
               </span>
             </div>
           </div>
+
+          {proposal.fee_summary.dividend_tax_note && (
+            <div className="text-[10px] text-slate-500 px-1">
+              Note: {proposal.fee_summary.dividend_tax_note}
+              {(proposal.fee_summary.total_fx_conversion_fee_usd ?? 0) > 0 &&
+                ` • IDR→USD FX Conversion Fee (0.2775% incl. VAT): ${formatUsd(
+                  proposal.fee_summary.total_fx_conversion_fee_usd ?? 0
+                )}`}
+            </div>
+          )}
+
+          {/* 5-Section CFO Executive Consultation Brief */}
+          {proposal.consultation_brief && (
+            <details className="rounded-xl bg-slate-950 border border-slate-800 p-3 text-xs">
+              <summary className="flex items-center justify-between cursor-pointer select-none font-bold text-slate-200">
+                <span>
+                  CFO Executive Consultation Brief (Recheck: {proposal.recheck_days ?? 7}d)
+                </span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    copyBriefText(proposal.consultation_brief ?? '');
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-cyan-300 border border-slate-700 cursor-pointer"
+                >
+                  <Copy className="h-3 w-3" />
+                  {copiedBrief ? 'Copied!' : 'Copy Brief'}
+                </button>
+              </summary>
+              <pre className="mt-2.5 pt-2.5 border-t border-slate-800 whitespace-pre-wrap font-mono text-[11px] text-slate-300 leading-relaxed max-h-72 overflow-y-auto">
+                {proposal.consultation_brief}
+              </pre>
+            </details>
+          )}
 
           {/* Cited Macro Catalysts */}
           {proposal.catalysts.length > 0 && (

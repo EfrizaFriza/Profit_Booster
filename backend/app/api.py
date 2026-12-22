@@ -1,37 +1,18 @@
 """
 FastAPI REST + Server-Sent Events (SSE) Backend for the UMKM Treasury Copilot.
-
-Endpoints:
-- GET  /api/health
-- GET  /api/umkm/profile
-- PUT  /api/umkm/profile
-- POST /api/umkm/upload-csv
-- GET  /api/scenarios
-- POST /api/scenarios/{scenario_id}/load
-- GET  /api/portfolio
-- GET  /api/macro
-- POST /api/agent/run
-- GET  /api/agent/runs/{run_id}
-- GET  /api/agent/runs/{run_id}/stream       (SSE real-time trace stream)
-- GET  /api/proposals
-- POST /api/proposals/{proposal_id}/approve  (Atomic idempotency + TTL + Pre-Commit Drift/Solvency check)
-- POST /api/proposals/{proposal_id}/reject
-- POST /api/proposals/{proposal_id}/modify-cap
-- GET  /api/demo/drift
-- POST /api/demo/drift                       (Interactive >1% slippage drift simulator toggle)
-- GET  /api/audit-log
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -48,6 +29,7 @@ from app.adapters.brokers import (
 )
 from app.adapters.storage import StorageAdapter, build_storage_adapter
 from app.analyst_agent import AntigravityAnalyst, TraceEmitter, TreasuryAgentOrchestrator
+from app.auth import AuthenticatedUser, get_current_user, is_firebase_auth_required
 from app.config import (
     ASSET_REGISTRY,
     MACRO_CACHE_PATH,
@@ -60,6 +42,7 @@ from app.config import (
     get_binance_symbol_map,
     get_runtime_settings,
 )
+from app.csv_mapper import analyze_uploaded_csv, generate_csv_template
 from app.data_ingestion import MacroDataIngestor, evaluate_macro_catalysts_from_snapshot
 from app.guardrails import is_proposal_expired, verify_pre_commit_guardrails
 from app.models import (
@@ -72,7 +55,6 @@ from app.models import (
     utc_now_iso,
 )
 from app.portfolio_manager import PortfolioManager, YFinancePriceProvider
-from app.csv_mapper import analyze_uploaded_csv, generate_csv_template
 from app.scenarios import apply_scenario_to_runtime, list_scenarios
 from app.solvency import assess_solvency
 
@@ -83,6 +65,7 @@ class AgentRunRequest(BaseModel):
     )
     mode: Optional[str] = None
     cap_override_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    recheck_days: Optional[int] = Field(default=None, ge=1, le=60)
 
 
 class ProposalDecisionRequest(BaseModel):
@@ -100,7 +83,7 @@ class DriftToggleRequest(BaseModel):
 
 
 class AppContext:
-    """Dependency container holding active storage, mock broker state, and cache paths."""
+    """Dependency container holding active storage, per-user mock brokers, and cache paths."""
 
     def __init__(
         self,
@@ -117,12 +100,34 @@ class AppContext:
             price_cache_path=self.price_cache_path,
             fee_profile=get_runtime_settings().broker_fee_profile,
         )
+        self._lock = threading.Lock()
+        self._user_brokers: dict[str, MockBrokerAdapter] = {"default": self.mock_broker}
 
-    def active_broker(self) -> BrokerAdapter:
-        self.mock_broker.fee_profile = get_runtime_settings().broker_fee_profile
-        return build_broker_adapter(storage=self.storage, mock_singleton=self.mock_broker)
+    def storage_for(self, user_id: str = "default") -> StorageAdapter:
+        if user_id == "default":
+            return self.storage
+        return self.storage.for_user(user_id)
 
-    def build_pm(self) -> PortfolioManager:
+    def mock_broker_for(self, user_id: str = "default") -> MockBrokerAdapter:
+        if user_id == "default":
+            return self.mock_broker
+        with self._lock:
+            mb = self._user_brokers.get(user_id)
+            if mb is None:
+                mb = MockBrokerAdapter(
+                    storage=self.storage_for(user_id),
+                    price_cache_path=self.price_cache_path,
+                    fee_profile=get_runtime_settings().broker_fee_profile,
+                )
+                self._user_brokers[user_id] = mb
+            return mb
+
+    def active_broker(self, user_id: str = "default") -> BrokerAdapter:
+        mb = self.mock_broker_for(user_id)
+        mb.fee_profile = get_runtime_settings().broker_fee_profile
+        return build_broker_adapter(storage=self.storage_for(user_id), mock_singleton=mb)
+
+    def build_pm(self, user_id: str = "default") -> PortfolioManager:
         cfg = get_runtime_settings()
         return PortfolioManager(
             price_provider=YFinancePriceProvider(
@@ -130,7 +135,7 @@ class AppContext:
                 offline=cfg.offline_mode,
             ),
             offline=cfg.offline_mode,
-            storage=self.storage,
+            storage=self.storage_for(user_id),
         )
 
 
@@ -138,8 +143,8 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
     context = ctx or AppContext()
     app = FastAPI(
         title="UMKM Solvency-First Autonomous Treasury Copilot API",
-        version="2.0.0",
-        description="Tech League 2026 — 3-Bucket Solvency Firewall, Tool-Calling Agent & HITL Guardrails",
+        version="2.1.0",
+        description="Tech League 2026 — 3-Bucket Solvency Firewall, Tool-Calling Agent, Multi-User Auth & HITL Guardrails",
     )
     app.state.ctx = context
 
@@ -156,9 +161,19 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
     def _ctx() -> AppContext:
         return app.state.ctx
 
-    # ----------------------------- Health & Runtime ------------------------ #
+    # ----------------------------- Auth & Health --------------------------- #
+    @app.get("/api/auth/me")
+    def get_auth_me(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
+        return {
+            "uid": user.uid,
+            "is_anonymous": user.is_anonymous,
+            "email": user.email,
+            "auth_mode": user.auth_mode,
+            "firebase_auth_required": is_firebase_auth_required(),
+        }
+
     @app.get("/api/health")
-    def get_health() -> dict[str, Any]:
+    def get_health(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
         cfg = get_runtime_settings()
         probe = AntigravityAnalyst(offline=cfg.offline_mode)
         llm_ready, llm_note = probe.is_configured()
@@ -180,11 +195,11 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
             "active_agent_engine": active_engine,
             "configured_agent_engine": active_engine,
             "llm_status_note": llm_note,
-            "simulated_drift": _ctx().mock_broker.get_drift_state(),
+            "simulated_drift": _ctx().mock_broker_for(user.uid).get_drift_state(),
             "max_slippage_pct": MAX_SLIPPAGE_PCT,
+            "firebase_auth_required": is_firebase_auth_required(),
         }
 
-    # ----------------------------- Broker Routing Status ------------------- #
     @app.get("/api/broker/status")
     def get_broker_status() -> dict[str, Any]:
         cfg = get_runtime_settings()
@@ -218,20 +233,25 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
 
     # ----------------------------- UMKM Profile & CSV ---------------------- #
     @app.get("/api/umkm/profile")
-    def get_umkm_profile() -> dict[str, Any]:
+    def get_umkm_profile(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
         c = _ctx()
-        prof = c.storage.load_umkm_profile()
-        pm = c.build_pm()
+        store = c.storage_for(user.uid)
+        prof = store.load_umkm_profile()
+        pm = c.build_pm(user.uid)
         val = pm.valuate()
         sol = assess_solvency(prof, pm.portfolio, val)
         return {"profile": prof.model_dump(mode="json"), "solvency": sol.model_dump(mode="json")}
 
     @app.put("/api/umkm/profile")
-    def update_umkm_profile(profile: UMKMProfile) -> dict[str, Any]:
+    def update_umkm_profile(
+        profile: UMKMProfile,
+        user: AuthenticatedUser = Depends(get_current_user),
+    ) -> dict[str, Any]:
         c = _ctx()
+        store = c.storage_for(user.uid)
         updated = profile.model_copy(update={"updated_at": utc_now_iso()})
-        c.storage.save_umkm_profile(updated)
-        c.storage.append_audit_log(
+        store.save_umkm_profile(updated)
+        store.append_audit_log(
             AuditLogEntry(
                 audit_id=f"aud_{uuid.uuid4().hex[:10]}",
                 actor="HUMAN_OPERATOR",
@@ -239,11 +259,12 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
                 status="SAVED",
                 summary=(
                     f"Updated UMKM profile '{updated.business_name}': Liquid Cash Rp {updated.liquid_cash_idr:,.0f}, "
-                    f"Monthly OPEX Rp {updated.monthly_opex_idr:,.0f}, Imported COGS {updated.imported_cogs_pct:.1f}%."
+                    f"Monthly OPEX Rp {updated.monthly_opex_idr:,.0f}, Imported COGS {updated.imported_cogs_pct:.1f}%, "
+                    f"Recheck {updated.recheck_days}d."
                 ),
             )
         )
-        pm = c.build_pm()
+        pm = c.build_pm(user.uid)
         val = pm.valuate()
         sol = assess_solvency(updated, pm.portfolio, val)
         return {"profile": updated.model_dump(mode="json"), "solvency": sol.model_dump(mode="json")}
@@ -267,8 +288,10 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
     async def upload_umkm_csv(
         request: Request,
         file: Optional[UploadFile] = File(default=None),
+        user: AuthenticatedUser = Depends(get_current_user),
     ) -> dict[str, Any]:
         c = _ctx()
+        store = c.storage_for(user.uid)
         try:
             if file is not None:
                 raw_bytes = await file.read()
@@ -280,12 +303,10 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         out = analysis.model_dump(mode="json")
-
-        # Stage 1 Strict Schema Fast-Path: apply immediately & return profile + solvency
         if analysis.status == "READY_TO_APPLY":
             parsed = analysis.extracted_profile
-            c.storage.save_umkm_profile(parsed)
-            c.storage.append_audit_log(
+            store.save_umkm_profile(parsed)
+            store.append_audit_log(
                 AuditLogEntry(
                     audit_id=f"aud_{uuid.uuid4().hex[:10]}",
                     actor="HUMAN_OPERATOR",
@@ -294,20 +315,21 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
                     summary=f"Imported canonical UMKM profile '{parsed.business_name}' via STRICT CSV fast-path.",
                 )
             )
-            pm = c.build_pm()
+            pm = c.build_pm(user.uid)
             val = pm.valuate()
             sol = assess_solvency(parsed, pm.portfolio, val)
             out["profile"] = parsed.model_dump(mode="json")
             out["solvency"] = sol.model_dump(mode="json")
             return out
-
-        # Stage 2 Messy-CSV Mapper: NEVER overwrite active profile without human confirmation!
         return out
 
     @app.post("/api/umkm/confirm-csv")
-    def confirm_umkm_csv(payload: dict[str, Any]) -> dict[str, Any]:
-        """Persist human-confirmed/edited UMKMFinancialInput from the Smart CSV Preview Modal."""
+    def confirm_umkm_csv(
+        payload: dict[str, Any],
+        user: AuthenticatedUser = Depends(get_current_user),
+    ) -> dict[str, Any]:
         c = _ctx()
+        store = c.storage_for(user.uid)
         raw_prof = payload.get("profile") if isinstance(payload.get("profile"), dict) else payload
         parser_used = str(payload.get("parser_used", "HEURISTIC_MAPPER"))
         detected_format = str(payload.get("detected_format", "MESSY_CSV"))
@@ -316,8 +338,8 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        c.storage.save_umkm_profile(confirmed)
-        c.storage.append_audit_log(
+        store.save_umkm_profile(confirmed)
+        store.append_audit_log(
             AuditLogEntry(
                 audit_id=f"aud_{uuid.uuid4().hex[:10]}",
                 actor="HUMAN_OPERATOR",
@@ -330,7 +352,7 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
                 metadata={"parser_used": parser_used, "detected_format": detected_format},
             )
         )
-        pm = c.build_pm()
+        pm = c.build_pm(user.uid)
         val = pm.valuate()
         sol = assess_solvency(confirmed, pm.portfolio, val)
         return {
@@ -345,25 +367,27 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
         return {"scenarios": [s.model_dump(mode="json") for s in list_scenarios()]}
 
     @app.post("/api/scenarios/{scenario_id}/load")
-    def load_scenario(scenario_id: str) -> dict[str, Any]:
+    def load_scenario(
+        scenario_id: str,
+        user: AuthenticatedUser = Depends(get_current_user),
+    ) -> dict[str, Any]:
         c = _ctx()
+        store = c.storage_for(user.uid)
         try:
             prof, port = apply_scenario_to_runtime(
                 scenario_id,
-                storage=c.storage,
+                storage=store,
                 price_cache_path=c.price_cache_path,
                 macro_cache_path=c.macro_cache_path,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-        # Supersede any prior pending proposals so switching presets never leaves orphans
-        if hasattr(c.storage, "supersede_pending_proposals"):
-            c.storage.supersede_pending_proposals(f"Superseded by scenario load '{scenario_id}'")
-        # Reset simulated drift when loading a clean scenario preset
-        c.mock_broker.set_simulated_drift(False)
+        if hasattr(store, "supersede_pending_proposals"):
+            store.supersede_pending_proposals(f"Superseded by scenario load '{scenario_id}'")
+        c.mock_broker_for(user.uid).set_simulated_drift(False)
 
-        c.storage.append_audit_log(
+        store.append_audit_log(
             AuditLogEntry(
                 audit_id=f"aud_{uuid.uuid4().hex[:10]}",
                 actor="SCENARIO_INJECTOR",
@@ -373,7 +397,7 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
                 metadata={"scenario_id": scenario_id},
             )
         )
-        pm = c.build_pm()
+        pm = c.build_pm(user.uid)
         val = pm.valuate()
         sol = assess_solvency(prof, port, val)
         return {
@@ -386,10 +410,11 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
 
     # ----------------------------- Portfolio & Macro ----------------------- #
     @app.get("/api/portfolio")
-    def get_portfolio() -> dict[str, Any]:
+    def get_portfolio(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
         c = _ctx()
-        prof = c.storage.load_umkm_profile()
-        pm = c.build_pm()
+        store = c.storage_for(user.uid)
+        prof = store.load_umkm_profile()
+        pm = c.build_pm(user.uid)
         tickers = set(pm.portfolio.holdings.keys()) | set(ASSET_REGISTRY.keys())
         for m in TRANSLATION_TABLE.values():
             tickers.add(m["primary"])
@@ -416,10 +441,14 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
 
     # ----------------------------- Agent Execution & SSE ------------------- #
     @app.post("/api/agent/run")
-    def run_agent(req: AgentRunRequest = AgentRunRequest()) -> dict[str, Any]:
+    def run_agent(
+        req: AgentRunRequest = AgentRunRequest(),
+        user: AuthenticatedUser = Depends(get_current_user),
+    ) -> dict[str, Any]:
         c = _ctx()
+        store = c.storage_for(user.uid)
         orchestrator = TreasuryAgentOrchestrator(
-            storage=c.storage,
+            storage=store,
             price_cache_path=c.price_cache_path,
             macro_cache_path=c.macro_cache_path,
         )
@@ -427,6 +456,7 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
             user_goal=req.goal,
             mode_override=req.mode,
             cap_override_pct=req.cap_override_pct,
+            recheck_days=req.recheck_days,
         )
         return {
             "run_id": result.run_id,
@@ -437,30 +467,33 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
         }
 
     @app.get("/api/agent/runs/latest")
-    def get_latest_agent_run() -> dict[str, Any]:
-        c = _ctx()
-        run_id = c.storage.get_latest_run_id()
+    def get_latest_agent_run(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
+        store = _ctx().storage_for(user.uid)
+        run_id = store.get_latest_run_id()
         if not run_id:
             return {"run_id": None, "events": []}
-        events = c.storage.get_trace_events(run_id)
+        events = store.get_trace_events(run_id)
         return {"run_id": run_id, "events": [e.model_dump(mode="json") for e in events]}
 
     @app.get("/api/agent/runs/{run_id}")
-    def get_agent_run(run_id: str) -> dict[str, Any]:
-        c = _ctx()
-        events = c.storage.get_trace_events(run_id)
+    def get_agent_run(
+        run_id: str,
+        user: AuthenticatedUser = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        events = _ctx().storage_for(user.uid).get_trace_events(run_id)
         return {"run_id": run_id, "events": [e.model_dump(mode="json") for e in events]}
 
     @app.get("/api/agent/runs/{run_id}/stream")
-    async def stream_agent_run(run_id: str) -> StreamingResponse:
-        """SSE stream delivering ordered AgentTraceEvents for the Glass-Box Trace UI."""
-        c = _ctx()
+    async def stream_agent_run(
+        run_id: str,
+        user: AuthenticatedUser = Depends(get_current_user),
+    ) -> StreamingResponse:
+        store = _ctx().storage_for(user.uid)
 
         async def _event_generator():
             sent_seqs: set[int] = set()
-            # Deliver all persisted events and watch briefly for terminal/HITL state
             for _ in range(15):
-                events = c.storage.get_trace_events(run_id)
+                events = store.get_trace_events(run_id)
                 terminal_seen = False
                 for ev in events:
                     if ev.seq not in sent_seqs:
@@ -491,8 +524,8 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
         )
 
     # ----------------------------- Proposals & HITL Actions ---------------- #
-    def _refresh_expired_proposals(c: AppContext) -> list[ExecutionProposal]:
-        proposals = c.storage.list_proposals(limit=25)
+    def _refresh_expired_proposals(store: StorageAdapter) -> list[ExecutionProposal]:
+        proposals = store.list_proposals(limit=25)
         refreshed: list[ExecutionProposal] = []
         for p in proposals:
             if p.status == ProposalStatus.PENDING_APPROVAL and is_proposal_expired(p):
@@ -508,9 +541,9 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
                         return upd, True
                     return cur, False
 
-                upd_p, changed = c.storage.mutate_proposal_atomic(p.proposal_id, _expire)
+                upd_p, changed = store.mutate_proposal_atomic(p.proposal_id, _expire)
                 if changed:
-                    c.storage.append_audit_log(
+                    store.append_audit_log(
                         AuditLogEntry(
                             audit_id=f"aud_{uuid.uuid4().hex[:10]}",
                             actor="GUARDRAIL_ENGINE",
@@ -527,34 +560,28 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
         return refreshed
 
     @app.get("/api/proposals")
-    def get_proposals() -> dict[str, Any]:
-        c = _ctx()
-        items = _refresh_expired_proposals(c)
+    def get_proposals(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
+        store = _ctx().storage_for(user.uid)
+        items = _refresh_expired_proposals(store)
         return {"proposals": [p.model_dump(mode="json") for p in items]}
 
     @app.post("/api/proposals/{proposal_id}/approve")
     def approve_proposal(
         proposal_id: str,
         req: ProposalDecisionRequest = ProposalDecisionRequest(),
+        user: AuthenticatedUser = Depends(get_current_user),
     ) -> dict[str, Any]:
-        """
-        Atomically approve & execute a staged HITL proposal:
-        1. Idempotency check: if already EXECUTED, return existing receipts with zero duplicate orders.
-        2. Pre-commit TTL, price drift (>1.0%), and live Bucket 1 solvency re-check.
-        3. Execute SELL -> BUY orders via active BrokerAdapter, persist receipts, update portfolio & IDR cash.
-        """
         c = _ctx()
-        broker = c.active_broker()
+        store = c.storage_for(user.uid)
+        broker = c.active_broker(user.uid)
 
         def _atomic_approve(current: ExecutionProposal) -> tuple[ExecutionProposal, dict[str, Any]]:
-            # 1. Idempotency replay
             if current.status == ProposalStatus.EXECUTED:
                 return current, {"idempotent_replay": True, "aborted": False}
 
             if current.status != ProposalStatus.PENDING_APPROVAL:
                 raise ValueError(f"Proposal '{proposal_id}' is in terminal state '{current.status.value}'.")
 
-            # Gather live/mock quotes for pre-commit guardrail re-check
             executable = [ins for ins in current.instructions if ins.action in ("BUY", "SELL")]
             live_quotes: dict[str, float] = {}
             for ins in executable:
@@ -566,8 +593,8 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
             except Exception:
                 live_quotes["IDR=X"] = current.usd_idr_snapshot
 
-            live_profile = c.storage.load_umkm_profile()
-            live_portfolio = c.storage.load_portfolio()
+            live_profile = store.load_umkm_profile()
+            live_portfolio = store.load_portfolio()
 
             verdict = verify_pre_commit_guardrails(
                 proposal=current,
@@ -576,7 +603,7 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
                 current_portfolio=live_portfolio,
                 max_slippage_pct=MAX_SLIPPAGE_PCT,
             )
-            emitter = TraceEmitter(run_id=current.run_id, storage=c.storage)
+            emitter = TraceEmitter(run_id=current.run_id, storage=store)
 
             if not verdict.passed:
                 emitter.emit(
@@ -612,7 +639,6 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
                 payload={"checks": verdict.checks, "max_drift_pct": verdict.max_observed_drift_pct},
             )
 
-            # Execute SELL -> BUY through active BrokerAdapter with idempotency_key
             ordered_exec = [i for i in executable if i.action == "SELL"] + [
                 i for i in executable if i.action == "BUY"
             ]
@@ -621,9 +647,8 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
                 receipt = broker.place_order(ins, idempotency_key=current.idempotency_key)
                 receipts.append(receipt)
 
-            # Mutate portfolio & UMKM liquid IDR cash if executable trades ran
             if ordered_exec:
-                pm = c.build_pm()
+                pm = c.build_pm(user.uid)
                 fx = live_quotes.get("IDR=X") or current.usd_idr_snapshot
                 extra_usd = abs(current.idr_cash_delta) / fx if current.idr_cash_delta < 0 else 0.0
                 recall_usd = current.idr_cash_delta / fx if current.idr_cash_delta > 0 else 0.0
@@ -635,7 +660,7 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
                 )
                 if abs(current.idr_cash_delta) > 1e-2:
                     new_liquid_idr = max(0.0, float(round(live_profile.liquid_cash_idr + current.idr_cash_delta)))
-                    c.storage.save_umkm_profile(
+                    store.save_umkm_profile(
                         live_profile.model_copy(update={"liquid_cash_idr": new_liquid_idr, "updated_at": utc_now_iso()})
                     )
 
@@ -666,7 +691,7 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
             return executed_prop, {"idempotent_replay": False, "aborted": False}
 
         try:
-            updated_prop, meta = c.storage.mutate_proposal_atomic(proposal_id, _atomic_approve)
+            updated_prop, meta = store.mutate_proposal_atomic(proposal_id, _atomic_approve)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -675,7 +700,7 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         if not meta["idempotent_replay"]:
-            c.storage.append_audit_log(
+            store.append_audit_log(
                 AuditLogEntry(
                     audit_id=f"aud_{uuid.uuid4().hex[:10]}",
                     actor="GUARDRAIL_ENGINE" if meta["aborted"] else "HUMAN_OPERATOR",
@@ -705,8 +730,9 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
     def reject_proposal(
         proposal_id: str,
         req: ProposalDecisionRequest = ProposalDecisionRequest(reason="Rejected by human operator"),
+        user: AuthenticatedUser = Depends(get_current_user),
     ) -> dict[str, Any]:
-        c = _ctx()
+        store = _ctx().storage_for(user.uid)
 
         def _atomic_reject(current: ExecutionProposal) -> tuple[ExecutionProposal, bool]:
             if current.status == ProposalStatus.REJECTED:
@@ -720,7 +746,7 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
                     "decision_note": req.reason,
                 }
             )
-            emitter = TraceEmitter(run_id=current.run_id, storage=c.storage)
+            emitter = TraceEmitter(run_id=current.run_id, storage=store)
             emitter.emit(
                 AgentTraceEventType.ABORTED,
                 "Proposal Rejected by Human Operator",
@@ -730,14 +756,14 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
             return upd, True
 
         try:
-            updated_prop, changed = c.storage.mutate_proposal_atomic(proposal_id, _atomic_reject)
+            updated_prop, changed = store.mutate_proposal_atomic(proposal_id, _atomic_reject)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
         if changed:
-            c.storage.append_audit_log(
+            store.append_audit_log(
                 AuditLogEntry(
                     audit_id=f"aud_{uuid.uuid4().hex[:10]}",
                     actor="HUMAN_OPERATOR",
@@ -751,11 +777,15 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
         return {"proposal": updated_prop.model_dump(mode="json")}
 
     @app.post("/api/proposals/{proposal_id}/modify-cap")
-    def modify_proposal_cap(proposal_id: str, req: ModifyCapRequest) -> dict[str, Any]:
-        """Mark existing proposal MODIFIED and re-run deterministic rebalancer with lower human risk cap."""
+    def modify_proposal_cap(
+        proposal_id: str,
+        req: ModifyCapRequest,
+        user: AuthenticatedUser = Depends(get_current_user),
+    ) -> dict[str, Any]:
         c = _ctx()
+        store = c.storage_for(user.uid)
 
-        def _mark_modified(current: ExecutionProposal) -> tuple[ExecutionProposal, str]:
+        def _mark_modified(current: ExecutionProposal) -> tuple[ExecutionProposal, tuple[str, int]]:
             if current.status != ProposalStatus.PENDING_APPROVAL:
                 raise ValueError(f"Cannot modify cap on proposal in state '{current.status.value}'.")
             upd = current.model_copy(
@@ -765,16 +795,16 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
                     "decision_note": f"Superseded by human cap override ({req.max_deployed_cap_pct:.1f}%): {req.reason}",
                 }
             )
-            return upd, current.user_goal
+            return upd, (current.user_goal, current.recheck_days)
 
         try:
-            old_prop, goal = c.storage.mutate_proposal_atomic(proposal_id, _mark_modified)
+            old_prop, (goal, prev_recheck) = store.mutate_proposal_atomic(proposal_id, _mark_modified)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-        c.storage.append_audit_log(
+        store.append_audit_log(
             AuditLogEntry(
                 audit_id=f"aud_{uuid.uuid4().hex[:10]}",
                 actor="HUMAN_OPERATOR",
@@ -788,13 +818,14 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
         )
 
         orchestrator = TreasuryAgentOrchestrator(
-            storage=c.storage,
+            storage=store,
             price_cache_path=c.price_cache_path,
             macro_cache_path=c.macro_cache_path,
         )
         rerun = orchestrator.run(
             user_goal=f"{goal} [Human Cap Override: max {req.max_deployed_cap_pct:.1f}% deployed]",
             cap_override_pct=req.max_deployed_cap_pct,
+            recheck_days=prev_recheck,
         )
         return {
             "superseded_proposal_id": old_prop.proposal_id,
@@ -805,14 +836,18 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
 
     # ----------------------------- Demo Slippage Drift Simulator ----------- #
     @app.get("/api/demo/drift")
-    def get_demo_drift() -> dict[str, Any]:
-        return _ctx().mock_broker.get_drift_state()
+    def get_demo_drift(user: AuthenticatedUser = Depends(get_current_user)) -> dict[str, Any]:
+        return _ctx().mock_broker_for(user.uid).get_drift_state()
 
     @app.post("/api/demo/drift")
-    def set_demo_drift(req: DriftToggleRequest) -> dict[str, Any]:
+    def set_demo_drift(
+        req: DriftToggleRequest,
+        user: AuthenticatedUser = Depends(get_current_user),
+    ) -> dict[str, Any]:
         c = _ctx()
-        state = c.mock_broker.set_simulated_drift(req.enabled, req.drift_pct)
-        c.storage.append_audit_log(
+        store = c.storage_for(user.uid)
+        state = c.mock_broker_for(user.uid).set_simulated_drift(req.enabled, req.drift_pct)
+        store.append_audit_log(
             AuditLogEntry(
                 audit_id=f"aud_{uuid.uuid4().hex[:10]}",
                 actor="HUMAN_OPERATOR",
@@ -828,8 +863,11 @@ def create_app(ctx: Optional[AppContext] = None) -> FastAPI:
 
     # ----------------------------- Audit Log ------------------------------- #
     @app.get("/api/audit-log")
-    def get_audit_log(limit: int = 100) -> dict[str, Any]:
-        entries = _ctx().storage.list_audit_logs(limit=limit)
+    def get_audit_log(
+        limit: int = 100,
+        user: AuthenticatedUser = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        entries = _ctx().storage_for(user.uid).list_audit_logs(limit=limit)
         return {"entries": [e.model_dump(mode="json") for e in entries]}
 
     return app

@@ -1,3 +1,10 @@
+export interface AuthUserState {
+  uid: string;
+  isAnonymous: boolean;
+  email: string | null;
+  provider: 'firebase' | 'session_fallback';
+}
+
 export interface HealthResponse {
   status: string;
   app_env: string;
@@ -16,6 +23,7 @@ export interface HealthResponse {
     drift_pct: number;
   };
   max_slippage_pct: number;
+  firebase_auth_required?: boolean;
 }
 
 export interface AdvancedCFOInputs {
@@ -48,6 +56,7 @@ export interface UMKMProfile {
   max_crypto_pct_bucket3: number;
   max_position_drawdown_pct?: number;
   shariah_compliant_only?: boolean;
+  recheck_days?: number;
   advanced_cfo?: AdvancedCFOInputs | null;
   updated_at?: string;
 }
@@ -243,6 +252,9 @@ export interface TradeInstruction {
   tax_pph_usd: number;
   exchange_fee_usd: number;
   spread_cost_usd: number;
+  fx_conversion_fee_usd?: number;
+  currency?: 'USD' | 'IDR';
+  display_price?: number | null;
   net_value: number;
   mid_price: number | null;
   exec_price: number | null;
@@ -270,6 +282,7 @@ export interface FeeSummary {
   total_tax_pph_usd: number;
   total_exchange_fee_usd: number;
   total_spread_cost_usd: number;
+  total_fx_conversion_fee_usd?: number;
   total_one_way_friction_usd: number;
   total_one_way_friction_idr: number;
   est_round_trip_friction_usd: number;
@@ -279,6 +292,7 @@ export interface FeeSummary {
   anti_churn_status: 'PASSED' | 'HOLD_TRIGGERED' | 'BYPASSED_EMERGENCY';
   ev_badge_text: string;
   tax_regime_summary: string;
+  dividend_tax_note?: string;
 }
 
 export interface BrokerOrderReceipt {
@@ -353,6 +367,9 @@ export interface ExecutionProposal {
   instructions: TradeInstruction[];
   fee_summary: FeeSummary;
   cap_override_pct: number | null;
+  recheck_days?: number;
+  consultation_brief?: string;
+  consultation_brief_source?: 'GEMINI' | 'TEMPLATE';
   idr_cash_delta: number;
   guardrail_checks: string[];
   receipts: BrokerOrderReceipt[];
